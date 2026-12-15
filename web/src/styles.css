@@ -491,3 +491,13 @@ mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: i
 .arrange[data-drop], .arrange.drop-here { outline: 2px dashed var(--primary); outline-offset: -6px; background: color-mix(in srgb, var(--primary) 8%, var(--bg)); }
 .arrange .drop-hint { margin: 4px 10px 8px; padding: 10px; border: 1px dashed var(--primary); border-radius: 8px; color: var(--primary); font-size: 12px; text-align: center; }
 .card-head .seg button { padding: 3px 10px; font-size: 13px; }
+
+/* A short block (15 minutes): one line in the middle instead of text cut off at the bottom. */
+.block.short { display: flex; align-items: center; padding-top: 0; padding-bottom: 0; }
+.block.short .t { flex: 1; align-items: center; white-space: nowrap; }
+.block.short .t > span { text-overflow: ellipsis; white-space: nowrap; }
+.block.short .t svg { margin-top: 0; }
+.block.short .check { width: 12px; height: 12px; margin-top: 0; }
+.block.short .check svg { width: 10px; height: 10px; }
+.block .t .at { margin-left: 5px; font-weight: 400; opacity: 0.8; }
+.block.short .resize { height: 4px; }

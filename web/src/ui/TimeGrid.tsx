@@ -16,6 +16,8 @@ const stepOf = (e: { shiftKey: boolean; altKey: boolean }) => (e.shiftKey || e.a
 const copyKey = (e: { ctrlKey: boolean; metaKey: boolean }) => e.ctrlKey || e.metaKey;
 /** A press that moved less than this is a click: a new event of the usual length, not a tiny range. */
 const CLICK_PX = 6;
+/** Blocks lower than this show one centred line. */
+const SHORT_PX = 28;
 /** All-day entries shown per day before "+N". */
 const ALL_DAY_ROWS = 2;
 export const DEFAULT_HOUR_PX = 64;
@@ -156,10 +158,12 @@ const DayColumn = memo(function DayColumn({ day, isToday, list, colorOf, dimPast
         const indent = Math.min(p.depth * 10, 40);
         const top = (p.start / 60) * hourPx;
         const height = Math.max(((p.end - p.start) / 60) * hourPx, 18);
+        // Too low for a line with paddings (15 minutes at the usual scale): one line in the middle, the time beside the title.
+        const short = height < SHORT_PX;
         const fixed = isVirtual(t) || (e.projected && !t.isEvent);
         const faded = !draft && (done || (dimPast && entryEnd(e) < now));
         return (
-          <div key={`${t.id}:${e.occurrence}:${e.part}`} className={`block ${filled ? "" : "task"} ${faded ? "past" : ""} ${t.eventType === "AWAY" ? "away" : ""} ${draft ? "draft" : ""}`}
+          <div key={`${t.id}:${e.occurrence}:${e.part}`} className={`block ${short ? "short" : ""} ${filled ? "" : "task"} ${faded ? "past" : ""} ${t.eventType === "AWAY" ? "away" : ""} ${draft ? "draft" : ""}`}
             style={{
               top, height, left: `calc(${p.lane * width}% + ${indent}px)`, width: `calc(${width}% - ${indent + 2}px)`,
               ...blockColors(color, filled, faded, 55),
@@ -172,7 +176,7 @@ const DayColumn = memo(function DayColumn({ day, isToday, list, colorOf, dimPast
             <div className="t">
               {!filled && !fixed && <Check done={isDone(t)} wont={t.status === "WONT_DO"} priority={0} onToggle={() => actions.toggle(e)} />}
               {t.repeatRule && !draft && <Icon name="repeat" size={11} />}
-              <span>{entryTitle(e)}</span>
+              <span>{entryTitle(e)}{short && <span className="at">{formatTime(e.start!)}</span>}</span>
             </div>
             {height >= 30 && <div className="when">{formatTime(e.start!)}–{formatTime(e.end! % MINUTES_PER_DAY)}{t.location ? ` · ${t.location}` : ""}</div>}
             {!fixed && e.part === e.parts && (
