@@ -746,8 +746,10 @@ private fun TimeBlockView(
     val dim = !event && (entry.projected || task.isDone)
     val fill = if (event) color else color.copy(alpha = if (dim) 0.14f else 0.28f)
     val ink = if (event) textOn(color) else if (dim) scheme.onSurfaceVariant else scheme.onSurface
-    val style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelLarge
-    val lineHeight = if (compact) 13.dp else 17.dp
+    // Too low for a line of the usual size with its padding (15 minutes): a small line in the middle.
+    val short = height < 26.dp
+    val style = if (compact || short) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelLarge
+    val lineHeight = if (compact || short) 13.dp else 17.dp
     val showTime = !compact && height >= 44.dp
     val lines = (((height - 4.dp) / lineHeight).toInt() - if (showTime) 1 else 0).coerceAtLeast(1)
     val away = task.eventType == EventType.AWAY.name
@@ -762,12 +764,14 @@ private fun TimeBlockView(
             .then(if (event) Modifier else Modifier.drawBehind { drawRect(color.copy(alpha = if (dim) 0.5f else 1f), size = Size(3.dp.toPx(), size.height)) })
             .then(if (away) Modifier.drawWithContent { hatch(ink.copy(alpha = 0.25f)); drawContent() } else Modifier)
             .clickable { actions.onOpen(entry) }
-            .padding(start = if (event) 4.dp else if (check) 0.dp else 6.dp, end = 2.dp, top = if (check) 0.dp else 2.dp),
+            .padding(start = if (event) 4.dp else if (check) 0.dp else 6.dp, end = 2.dp, top = if (check || short) 0.dp else 2.dp),
+        verticalAlignment = if (short) Alignment.CenterVertically else Alignment.Top,
     ) {
         if (check) PriorityCheckbox(task.isDone, task.priority, { actions.onToggleDone(task) }, small = true, modifier = Modifier.size(26.dp))
         Column(Modifier.padding(top = if (check) 4.dp else 0.dp)) {
             Text(
-                entryTitle(entry).let { if (task.eventType == EventType.FOCUS.name) "◎ $it" else it },
+                entryTitle(entry).let { if (task.eventType == EventType.FOCUS.name) "◎ $it" else it } +
+                    if (short && entry.start != null) ", " + clockText(entry.start) else "",
                 style = style,
                 fontWeight = FontWeight.Medium,
                 maxLines = lines,
