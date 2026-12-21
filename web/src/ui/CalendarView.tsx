@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  type LocalDate, dayOfWeek, formatTime, parts, plusDays, plusMonths, plusWeeks, plusYears, previousOrSame, withDayOfMonth,
+  type LocalDate, dayOfWeek, formatTime, parseTime, parts, plusDays, plusMonths, plusWeeks, plusYears, previousOrSame, withDayOfMonth,
 } from "../core/date";
 import { type CalendarLayer, cssColor, PERSONAL_CALENDAR_ID, type Task, argbOf } from "../data/model";
 import { allDayDue, epochAt, nowMinute, timedDue } from "../domain/dates";
@@ -16,6 +16,7 @@ import { Icon } from "./icons";
 import { ArrangePanel, TASK_DRAG } from "./ArrangePanel";
 import { CalendarFile } from "./CalendarFile";
 import { SyncButton } from "./SyncButton";
+import { zoneChoices, zoneTitle } from "../domain/zones";
 
 type Mode = "schedule" | "day" | "3days" | "week" | "month" | "year";
 const MODES: { key: Mode; label: string }[] = [
@@ -39,8 +40,10 @@ export function useCalendarSettings() {
   const [showHolidays, setShowHolidays] = useLocal("calendarHolidays", true);
   const [hourPx, setHourPx] = useLocal<number>("cal.hourPx", DEFAULT_HOUR_PX);
   const [scaleInfo, setScaleInfo] = useLocal("cal.scaleInfo", true);
+  const [secondZone, setSecondZone] = useLocal<string | null>("cal.secondZone", null);
+  const [work, setWork] = useLocal<{ start: number; end: number } | null>("cal.workHours", null);
   return {
-    hourPx, setHourPx, scaleInfo, setScaleInfo, hidden, setHidden, firstDay, setFirstDay, eventMinutes, setEventMinutes, defaultCalendar, setDefaultCalendar,
+    hourPx, setHourPx, scaleInfo, setScaleInfo, secondZone, setSecondZone, work, setWork, hidden, setHidden, firstDay, setFirstDay, eventMinutes, setEventMinutes, defaultCalendar, setDefaultCalendar,
     dimPast, setDimPast, weekends, setWeekends, showDone, setShowDone, showTasks, setShowTasks, showHolidays, setShowHolidays,
   };
 }
@@ -310,7 +313,7 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
         {mode === "schedule" && <ScheduleView from={anchor} days={scheduleDays} today={today} now={now} entries={entries} colorOf={colorOf} dimPast={s.dimPast}
           onOpen={openEntry} onMenu={openMenu} onDay={openDay} onMore={() => setScheduleDays(scheduleDays + SCHEDULE_DAYS)} />}
         {days.length > 0 && (
-          <TimeGrid days={days} today={today} now={now} entries={entries} colorOf={colorOf} dimPast={s.dimPast} hourPx={s.hourPx} setHourPx={s.setHourPx} dragging={dragging} carrying={arrange} scaleInfo={s.scaleInfo}
+          <TimeGrid days={days} today={today} now={now} entries={entries} colorOf={colorOf} dimPast={s.dimPast} hourPx={s.hourPx} setHourPx={s.setHourPx} dragging={dragging} carrying={arrange} scaleInfo={s.scaleInfo} secondZone={s.secondZone} work={s.work}
             onDay={openDay} onNew={newEvent} onOpen={openEntry} onToggle={toggleEntry} onMenu={openMenu} onShift={onShift} onCopy={onCopy} onDropTask={dropTask} onUnplan={unplan} />
         )}
       </div>
@@ -420,6 +423,25 @@ function LayersMenu({ s, calendars, onClose }: { s: Settings; calendars: Calenda
           {[5, 10, 15, 30, 45, 60, 90, 120].map((m) => <option key={m} value={m}>{m} мин</option>)}
         </select>
       </label>
+      <label className="row layer-check">Второй пояс
+        <select className="field" style={{ width: "auto", maxWidth: 160 }} value={s.secondZone ?? ""} aria-label="Второй часовой пояс"
+          onChange={(e) => s.setSecondZone(e.target.value || null)}>
+          <option value="">Нет</option>
+          {zoneChoices().map((id) => <option key={id} value={id}>{zoneTitle(id)}</option>)}
+        </select>
+      </label>
+      <label className="row layer-check">
+        <input type="checkbox" checked={s.work != null} onChange={(e) => s.setWork(e.target.checked ? { start: 9 * 60, end: 18 * 60 } : null)} />Рабочие часы
+      </label>
+      {s.work && (
+        <div className="row layer-check" style={{ paddingLeft: 30 }}>
+          <input className="field" type="time" style={{ width: "auto" }} aria-label="Начало рабочего дня" value={formatTime(s.work.start)}
+            onChange={(e) => { const m = parseTime(e.target.value); if (m != null && m < s.work!.end) s.setWork({ ...s.work!, start: m }); }} />
+          –
+          <input className="field" type="time" style={{ width: "auto" }} aria-label="Конец рабочего дня" value={formatTime(s.work.end)}
+            onChange={(e) => { const m = parseTime(e.target.value); if (m != null && m > s.work!.start) s.setWork({ ...s.work!, end: m }); }} />
+        </div>
+      )}
       <label className="row layer-check">Календарь новых
         <select className="field" style={{ width: "auto", maxWidth: 140 }} value={s.defaultCalendar} onChange={(e) => s.setDefaultCalendar(e.target.value)}>
           {calendars.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}

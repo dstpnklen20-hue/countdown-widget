@@ -224,17 +224,17 @@ label.row { display: flex; align-items: center; gap: 8px; }
 .more-link { font-size: 11px; color: var(--muted); padding-left: 4px; }
 .grid-wrap { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .grid-head { display: flex; border-bottom: 1px solid var(--line); }
-.grid-head .gutter { width: 56px; flex: none; }
+.grid-head .gutter { width: var(--gutter, 56px); flex: none; }
 .grid-head .day { flex: 1; text-align: center; padding: 4px 0 6px; cursor: pointer; }
 .grid-head .day .n { display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; font-size: 20px; }
 .grid-head .day.today .n { background: var(--primary); color: var(--on-primary); }
 .grid-head .day .w { font-size: 12px; color: var(--muted); }
 .allday-row { display: flex; border-bottom: 1px solid var(--line); min-height: 8px; }
-.allday-row .gutter { width: 56px; flex: none; font-size: 11px; color: var(--faint); padding: 4px; }
+.allday-row .gutter { width: var(--gutter, 56px); flex: none; font-size: 11px; color: var(--faint); padding: 4px; }
 .allday-row .col { flex: 1; padding: 2px; min-width: 0; }
 .grid-scroll { flex: 1; overflow-y: auto; position: relative; }
 .grid { display: flex; position: relative; }
-.hours { width: 56px; flex: none; position: relative; }
+.hours { width: var(--gutter, 56px); flex: none; position: relative; }
 .hours span { position: absolute; right: 8px; transform: translateY(-50%); font-size: 11px; color: var(--faint); }
 .daycol { flex: 1; position: relative; border-left: 1px solid var(--line); min-width: 0; }
 .daycol .hourline { position: absolute; left: 0; right: 0; border-top: 1px solid var(--line); }
@@ -501,3 +501,11 @@ mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: i
 .block.short .check svg { width: 10px; height: 10px; }
 .block .t .at { margin-left: 5px; font-weight: 400; opacity: 0.8; }
 .block.short .resize { height: 4px; }
+
+
+/* A second time zone: its hours left of the usual ones, a little paler. */
+.grid-wrap.two-zones { --gutter: 96px; }
+.hours span.alt { right: auto; left: 6px; opacity: 0.7; }
+.grid-head .gutter .zones { display: flex; gap: 8px; }
+/* Outside working hours: a light shade over the column, under the blocks. */
+.daycol .offhours { position: absolute; left: 0; right: 0; background: color-mix(in srgb, var(--text) 5%, transparent); pointer-events: none; }

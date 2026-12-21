@@ -8,6 +8,7 @@ import { Check } from "./common";
 import { WEEKDAYS_SHORT } from "./format";
 import { Icon } from "./icons";
 import { FROM_CALENDAR, TASK_DRAG } from "./ArrangePanel";
+import { clockIn, zoneCity } from "../domain/zones";
 
 /** Drags on the grid land on 5 minutes, as in the app; with Shift or Alt held, on any minute. */
 const SNAP = 5;
@@ -135,8 +136,10 @@ function markPanel(panel: HTMLElement | null) {
 const wrap = (m: number) => ((m % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY;
 
 /** One day's blocks. What it draws depends only on these props, so moving the mouse elsewhere costs nothing. */
-const DayColumn = memo(function DayColumn({ day, isToday, list, colorOf, dimPast, now, hourPx, held, ghost, draw, actions }: {
+const DayColumn = memo(function DayColumn({ day, isToday, list, colorOf, dimPast, now, hourPx, workStart, workEnd, held, ghost, draw, actions }: {
   day: LocalDate; isToday: boolean; list: CalendarEntry[]; colorOf: (t: Task) => string; dimPast: boolean; now: number; hourPx: number;
+  /** Working hours, minutes of the day: the time outside them is shaded, as in Google Calendar. */
+  workStart: number | null; workEnd: number | null;
   held: CalendarEntry | null; ghost: Drag | null; draw: Draw | null; actions: BlockActions;
 }) {
   const placed = useMemo(() => {
@@ -146,6 +149,12 @@ const DayColumn = memo(function DayColumn({ day, isToday, list, colorOf, dimPast
   return (
     <div className={`daycol ${isToday ? "today" : ""}`} onPointerDown={(ev) => actions.pressEmpty(ev, day)} onClick={(ev) => actions.tapEmpty(ev, day)}
       onDragOver={(ev) => actions.dragOver(ev, day)} onDrop={(ev) => actions.drop(ev, day)}>
+      {workStart != null && workEnd != null && workEnd > workStart && (
+        <>
+          <div className="offhours" style={{ top: 0, height: (workStart / 60) * hourPx }} />
+          <div className="offhours" style={{ top: (workEnd / 60) * hourPx, bottom: 0 }} />
+        </>
+      )}
       {Array.from({ length: 24 }, (_, h) => <div key={h} className="hourline" style={{ top: h * hourPx }} />)}
       {placed.map((p) => {
         const e = p.item;
@@ -206,13 +215,17 @@ const DayColumn = memo(function DayColumn({ day, isToday, list, colorOf, dimPast
   );
 });
 
-export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, setHourPx, dragging, carrying, scaleInfo, onDay, onNew, onOpen, onToggle, onMenu, onShift, onCopy, onDropTask, onUnplan }: {
+export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, setHourPx, dragging, carrying, scaleInfo, secondZone, work, onDay, onNew, onOpen, onToggle, onMenu, onShift, onCopy, onDropTask, onUnplan }: {
   days: LocalDate[]; today: LocalDate; now: number; entries: Map<LocalDate, CalendarEntry[]>; colorOf: (t: Task) => string; dimPast: boolean;
   hourPx: number; setHourPx: (n: number) => void; dragging: React.MutableRefObject<boolean>;
   /** The panel is open: the all-day row stays, as a place to drop a task. */
   carrying: boolean;
   /** The week's number and the time zone above the hours. */
   scaleInfo: boolean;
+  /** A second time zone: its hours in a column left of the usual ones. */
+  secondZone: string | null;
+  /** Working hours (minutes of the day); null when not set. */
+  work: { start: number; end: number } | null;
   onDay: (d: LocalDate) => void; onNew: (d: LocalDate, minute: number | null, end?: number, at?: DOMRect) => void; onOpen: (e: CalendarEntry, at?: DOMRect) => void;
   onToggle: (e: CalendarEntry) => void; onMenu: (e: CalendarEntry, ev: React.MouseEvent) => void;
   onShift: (e: CalendarEntry, start: number, end: number) => void;
@@ -440,14 +453,20 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
     setDropAt(null);
   };
   return (
-    <div className="grid-wrap" onDragLeave={(ev) => !ev.currentTarget.contains(ev.relatedTarget as Node) && setDropAt(null)}>
+    <div className={`grid-wrap ${secondZone ? "two-zones" : ""}`} onDragLeave={(ev) => !ev.currentTarget.contains(ev.relatedTarget as Node) && setDropAt(null)}>
       <div className="grid-head">
         <div className="gutter">
           {scaleInfo && days.length > 0 && (
             <>
               <b title="Номер недели">Н{isoWeek(days[Math.floor(days.length / 2)])}</b>
-              <span title={`Часовой пояс: ${zone()}`}>{zoneLabel(days[0])}</span>
+              {!secondZone && <span title={`Часовой пояс: ${zone()}`}>{zoneLabel(days[0])}</span>}
             </>
+          )}
+          {secondZone && days.length > 0 && (
+            <span className="zones">
+              <span title={`Второй пояс: ${zoneCity(secondZone)}`}>{zoneLabel(days[0], secondZone)}</span>
+              <span title={`Часовой пояс: ${zone()}`}>{zoneLabel(days[0])}</span>
+            </span>
           )}
         </div>
         {days.map((d) => (
@@ -480,9 +499,13 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
         <div className="grid" style={{ height: hourPx * 24 }} ref={grid}>
           <div className="hours">
             {Array.from({ length: 23 }, (_, h) => <span key={h} style={{ top: (h + 1) * hourPx }}>{String(h + 1).padStart(2, "0")}:00</span>)}
+            {secondZone && days.length > 0 && Array.from({ length: 23 }, (_, h) => (
+              <span key={`z${h}`} className="alt" style={{ top: (h + 1) * hourPx }}>{clockIn(days[0], (h + 1) * 60, secondZone)}</span>
+            ))}
           </div>
           {days.map((d, di) => (
             <DayColumn key={d} day={d} isToday={d === today} list={entries.get(d) ?? EMPTY} colorOf={colorOf} dimPast={dimPast} now={now} hourPx={hourPx}
+              workStart={work?.start ?? null} workEnd={work?.end ?? null}
               held={di === heldDay && !drag!.copy ? drag!.entry : null}
               ghost={drag?.moved && heldDay + drag.dDay === di ? drag : null}
               draw={draw?.day === d ? draw : dropAt?.day === d ? dropAt : null} actions={actions} />
