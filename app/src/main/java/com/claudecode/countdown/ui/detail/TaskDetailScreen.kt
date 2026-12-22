@@ -119,6 +119,8 @@ fun TaskDetailScreen(
     vm: TaskDetailViewModel,
     onBack: () -> Unit,
     onOpenTask: (String) -> Unit,
+    /** Beside the list on a tablet: the top bar closes the panel instead of going back. */
+    inPane: Boolean = false,
 ) {
     val task by vm.task.collectAsStateWithLifecycle()
     val checklist by vm.checklist.collectAsStateWithLifecycle()
@@ -173,7 +175,11 @@ fun TaskDetailScreen(
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = scheme.background),
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад") } },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        if (inPane) Icon(Icons.Filled.Close, "Закрыть") else Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад")
+                    }
+                },
                 title = {
                     Box {
                         Row(

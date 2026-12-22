@@ -1,5 +1,7 @@
 package com.claudecode.countdown
 
+import com.claudecode.countdown.ui.detail.TASK_PANE_MIN_WIDTH_DP
+import com.claudecode.countdown.ui.detail.TaskPane
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import android.content.Context
@@ -197,6 +199,8 @@ class MainActivity : AppCompatActivity() {
         }
         var moreTools by remember { mutableStateOf<List<Tool>?>(null) }
         val openTask: (String) -> Unit = { nav.navigate("task/$it") }
+        // On a wide tablet a task from the lists opens beside them (B7); elsewhere on a screen of its own.
+        var paneTask by rememberSaveable { mutableStateOf<String?>(null) }
         val openTrash = { nav.navigate("trash") }
         val openToolbar = { nav.navigate("toolbar") }
         val calendarNav = remember(nav) {
@@ -212,6 +216,9 @@ class MainActivity : AppCompatActivity() {
         // Phones get a bottom bar; wider screens a side rail, and from ~720dp the lists panel stays open.
         val width = LocalConfiguration.current.screenWidthDp
         val wide = width >= 600
+        val withPane = width >= TASK_PANE_MIN_WIDTH_DP
+        val openListTask: (String) -> Unit = if (withPane) ({ paneTask = it }) else openTask
+        BackHandler(enabled = withPane && paneTask != null && tab == Tool.TASKS) { paneTask = null }
         val bar = barLayout(settings.tools, settings.barLimit)
         val searchOnBar = !wide && Tool.SEARCH in bar.visible
         val calendarTools = if (wide) railTools(settings.tools) - Tool.CALENDAR else emptyList()
@@ -237,7 +244,7 @@ class MainActivity : AppCompatActivity() {
             composable("home") {
                 val body = @Composable {
                     AnimatedContent(tab, transitionSpec = { Motion.sectionChange() }, label = "section") { current ->
-                        Section(current, tasksVm, snapshot, filterKey, selectFilter, openTask, openTrash, openToolbar, sections, wide, width, searchOnBar, calendarNav, calendarTools) { tab = it }
+                        Section(current, tasksVm, snapshot, filterKey, selectFilter, if (current == Tool.TASKS) openListTask else openTask, openTrash, openToolbar, sections, wide, width, searchOnBar, calendarNav, calendarTools) { tab = it }
                     }
                 }
                 if (wide) {
@@ -251,6 +258,24 @@ class MainActivity : AppCompatActivity() {
                             AppRail(settings.tools, tab, snapshot.today.dayOfMonth, onSelect = { tab = it }, onMore = { moreTools = it })
                         }
                         Box(Modifier.weight(1f)) { body() }
+                        val shown = paneTask.takeIf { withPane && tab == Tool.TASKS }
+                        AnimatedVisibility(
+                            shown != null,
+                            enter = expandHorizontally(Motion.soft(), expandFrom = Alignment.End),
+                            exit = shrinkHorizontally(Motion.soft(), shrinkTowards = Alignment.End),
+                        ) {
+                            // Keeps showing the last task while the panel slides away.
+                            var last by remember { mutableStateOf(shown) }
+                            if (shown != null) last = shown
+                            last?.let { id ->
+                                TaskPane(
+                                    id = id,
+                                    onClose = { paneTask = null },
+                                    onOpen = { paneTask = it },
+                                    onEvent = { paneTask = null; nav.navigate("task/$it") },
+                                )
+                            }
+                        }
                     }
                 } else {
                     Scaffold(
