@@ -95,6 +95,11 @@ data class Settings(
     val showBirthdays: Boolean = false,
     /** Recent searches, newest first. */
     val recentSearches: List<String> = emptyList(),
+    /** The "Распланировать" panel of the calendar: open or not, its grouping (an ArrangeBy name), lists left out, folded groups. */
+    val arrangeOpen: Boolean = false,
+    val arrangeBy: String = "LIST",
+    val arrangeHiddenLists: Set<String> = emptySet(),
+    val arrangeFolded: Set<String> = emptySet(),
 ) {
     val firstDay: DayOfWeek get() = DayOfWeek.of(firstDayOfWeek.coerceIn(1, 7))
 
@@ -173,6 +178,10 @@ class AppSettings(context: Context) {
         showHolidays = prefs.getBoolean("showHolidays", false),
         showBirthdays = prefs.getBoolean("showBirthdays", false),
         recentSearches = prefs.getString("recentSearches", null)?.split('\n')?.filter { it.isNotBlank() }.orEmpty(),
+        arrangeOpen = prefs.getBoolean("arrangeOpen", false),
+        arrangeBy = prefs.getString("arrangeBy", null) ?: "LIST",
+        arrangeHiddenLists = prefs.getStringSet("arrangeHiddenLists", emptySet()).orEmpty().toSet(),
+        arrangeFolded = prefs.getStringSet("arrangeFolded", emptySet()).orEmpty().toSet(),
     )
 
     private fun loadTools(): List<Tool> {
@@ -219,6 +228,10 @@ class AppSettings(context: Context) {
             .putBoolean("showHolidays", s.showHolidays)
             .putBoolean("showBirthdays", s.showBirthdays)
             .putString("recentSearches", s.recentSearches.joinToString("\n"))
+            .putBoolean("arrangeOpen", s.arrangeOpen)
+            .putString("arrangeBy", s.arrangeBy)
+            .putStringSet("arrangeHiddenLists", s.arrangeHiddenLists)
+            .putStringSet("arrangeFolded", s.arrangeFolded)
             .apply()
         _state.value = s
     }
@@ -284,6 +297,14 @@ class AppSettings(context: Context) {
         val q = query.trim()
         if (q.length < 2) return
         update { s -> s.copy(recentSearches = (listOf(q) + s.recentSearches.filter { !it.equals(q, ignoreCase = true) }).take(8)) }
+    }
+    fun setArrangeOpen(value: Boolean) = update { it.copy(arrangeOpen = value) }
+    fun setArrangeBy(name: String) = update { it.copy(arrangeBy = name) }
+    fun setArrangeListShown(id: String, shown: Boolean) = update {
+        it.copy(arrangeHiddenLists = if (shown) it.arrangeHiddenLists - id else it.arrangeHiddenLists + id)
+    }
+    fun setArrangeFolded(key: String, folded: Boolean) = update {
+        it.copy(arrangeFolded = if (folded) it.arrangeFolded + key else it.arrangeFolded - key)
     }
     fun clearRecentSearches() = update { it.copy(recentSearches = emptyList()) }
 }

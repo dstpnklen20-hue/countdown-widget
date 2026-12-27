@@ -1,6 +1,18 @@
 package com.claudecode.countdown.ui.calendar
 
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.outlined.Inbox
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import com.claudecode.countdown.domain.ArrangeBy
+import com.claudecode.countdown.domain.arrangeGroups
+import com.claudecode.countdown.ui.priorityCategory
 import com.claudecode.countdown.domain.dueDay
 import android.Manifest
 import androidx.activity.compose.BackHandler
@@ -184,6 +196,10 @@ private fun gridDays(page: CalendarPage, weekends: Boolean): Pair<List<LocalDate
     else -> dayRange(page.start.minusDays(1), 3) to GridPaging(1, 1, 1, 1)
 }
 
+/** From this width of the calendar the panel of undated tasks stands beside the grid (a tablet), not under it. */
+private val ARRANGE_BESIDE_MIN_WIDTH = 700.dp
+private val ARRANGE_WIDTH = 280.dp
+
 private val GRID_MODES = setOf(CalendarMode.DAY, CalendarMode.THREE_DAYS, CalendarMode.WEEK)
 
 internal const val SCHEDULE_DAYS_BACK = 366L
@@ -249,7 +265,10 @@ fun CalendarScreen(
     var selectedEpoch by rememberSaveable { mutableStateOf(today.toEpochDay()) }
     val selected = LocalDate.ofEpochDay(selectedEpoch)
     var monthPanel by rememberSaveable { mutableStateOf(false) }
-    var undatedPanel by rememberSaveable { mutableStateOf(false) }
+    // The panel of undated tasks: where it is on screen, and whether a block of the grid is held over it.
+    val arrangeOpen = settings.arrangeOpen
+    var panelBounds by remember { mutableStateOf<Rect?>(null) }
+    var overPanel by remember { mutableStateOf(false) }
     var viewMenu by remember { mutableStateOf(false) }
     var quick by remember { mutableStateOf<QuickDraft?>(null) }
     var sheet by remember { mutableStateOf<CalendarEntry?>(null) }
@@ -383,13 +402,40 @@ fun CalendarScreen(
         }
     }
 
-    /** Open tasks without a date, for the strip above the time grid. */
-    val undated = remember(snapshot.tasks) { snapshot.tasks.filter { !it.happens && !it.isDone && it.dueAt == null } }
+    /** Open tasks without a date, in the groups of the "Распланировать" panel. */
+    val arrangeBy = ArrangeBy.entries.firstOrNull { it.name == settings.arrangeBy } ?: ArrangeBy.LIST
+    val arranged = remember(snapshot, arrangeBy, settings.arrangeHiddenLists, arrangeOpen) {
+        if (!arrangeOpen) emptyList()
+        else arrangeGroups(
+            snapshot.tasks, snapshot.lists, snapshot.tags, { t -> snapshot.tagsByTask[t.id].orEmpty().map { it.tagId } },
+            arrangeBy, settings.arrangeHiddenLists, ::priorityCategory,
+        )
+    }
 
-    /** A task dropped on the time grid gets that time and the default length, with a reminder. */
-    fun scheduleTask(id: String, day: LocalDate, minute: Int) {
+    /** A task carried from the calendar to the panel: it loses its date and waits there to be planned again. */
+    fun unplan(id: String) {
         scope.launch {
             val before = repo.get(id) ?: return@launch
+            if (before.dueAt == null) return@launch
+            if (before.repeatRule != null) {
+                android.widget.Toast.makeText(context, "У повторяющейся задачи дату не убрать: сначала отключите повтор", android.widget.Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            repo.update(before.copy(startAt = null, dueAt = null, isAllDay = false, timeZone = null))
+            container.undo.offer("«${before.title}» — без даты") { repo.update(before) }
+        }
+    }
+
+    /** A task dropped on the time grid gets that time and the default length, with a reminder; on the all-day strip ([minute] null) just the day. */
+    fun scheduleTask(id: String, day: LocalDate, minute: Int?) {
+        scope.launch {
+            val before = repo.get(id) ?: return@launch
+            if (minute == null) {
+                val due = allDayDue(day)
+                repo.update(before.copy(startAt = null, dueAt = due.at, isAllDay = true, timeZone = due.timeZone))
+                container.undo.offer("«${before.title}» — ${day.format(DateTimeFormatter.ofPattern("d MMMM", ru))}") { repo.update(before) }
+                return@launch
+            }
             val start = timedDue(day, LocalTime.of(minute / 60, minute % 60))
             repo.update(before.copy(startAt = start.at, dueAt = start.at + settings.eventMinutes * 60_000L, isAllDay = false, timeZone = start.timeZone))
             if (repo.remindersOf(id).isEmpty()) repo.addReminder(id, 0)
@@ -514,8 +560,8 @@ fun CalendarScreen(
                         actions = {
                             IconButton(onClick = nav.openSearch) { Icon(Icons.Outlined.Search, "Поиск") }
                             if (mode == CalendarMode.DAY || mode == CalendarMode.THREE_DAYS || mode == CalendarMode.WEEK) {
-                                IconButton(onClick = { undatedPanel = !undatedPanel }) {
-                                    Icon(Icons.Outlined.Inbox, "Задачи без даты", tint = if (undatedPanel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                IconButton(onClick = { appSettings.setArrangeOpen(!arrangeOpen) }) {
+                                    Icon(Icons.Outlined.Inbox, "Распланировать задачи", tint = if (arrangeOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                             IconButton(onClick = { goTo(today); monthPanel = false }) { CalendarDayIcon(today.dayOfMonth, "К сегодня") }
@@ -534,111 +580,148 @@ fun CalendarScreen(
                     }
                 },
             ) { padding ->
-                Box(Modifier.fillMaxSize().padding(padding)) {
-                    Column(Modifier.fillMaxSize()) {
+                BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
+                    val gridMode = mode in GRID_MODES
+                    // Beside the grid where there is room for both, else under it.
+                    val beside = maxWidth >= ARRANGE_BESIDE_MIN_WIDTH
+                    val panelHeight = maxHeight * 0.42f
+                    val arrangeActions = ArrangeActions(
+                        onBy = { appSettings.setArrangeBy(it.name) },
+                        onListShown = appSettings::setArrangeListShown,
+                        onFold = appSettings::setArrangeFolded,
+                        onOpen = nav.openTask,
+                        onToggleDone = { vm.toggleDone(it) },
+                        onUnplan = ::unplan,
+                        onClose = { appSettings.setArrangeOpen(false) },
+                    )
+                    val panel: @Composable (Modifier) -> Unit = { m ->
+                        ArrangePanel(
+                            arrangeBy, arranged, snapshot.lists, settings.arrangeHiddenLists, settings.arrangeFolded, overPanel, arrangeActions,
+                            // Room for the round "+" over the end of the list.
+                            bottomPadding = 88.dp,
+                            modifier = m.onGloballyPositioned { panelBounds = it.boundsInRoot() },
+                        )
+                    }
+                    fun inPanel(at: Offset) = arrangeOpen && panelBounds?.contains(at) == true
+                    Row(Modifier.fillMaxSize()) {
+                        Column(Modifier.weight(1f).fillMaxHeight()) {
+                            AnimatedVisibility(
+                                visible = monthPanel && mode != CalendarMode.YEAR,
+                                enter = expandVertically(Motion.soft()) + fadeIn(Motion.soft()),
+                                exit = shrinkVertically(Motion.softOut()) + fadeOut(Motion.softOut()),
+                            ) {
+                                MonthPanel(selected, today, tasks, first) { day ->
+                                    goTo(day)
+                                    monthPanel = false
+                                }
+                            }
+                            val swipeThreshold = with(LocalDensity.current) { 72.dp.toPx() }
+                            AnimatedContent(
+                                targetState = if (gridMode) page.copy(jump = gridJumps) else page,
+                                // The time grid moves its days itself: a new page only for a jump or another view.
+                                contentKey = { if (it.mode in GRID_MODES) it.mode to it.jump else it },
+                                transitionSpec = {
+                                    when {
+                                        direction > 0 -> slideInHorizontally { it } togetherWith slideOutHorizontally { -it }
+                                        direction < 0 -> slideInHorizontally { -it } togetherWith slideOutHorizontally { it }
+                                        else -> fadeIn(Motion.soft()) togetherWith fadeOut(Motion.softOut())
+                                    }
+                                },
+                                label = "calendar",
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    // Swipe left/right moves to the next/previous month or year (the time grid swipes itself).
+                                    .then(
+                                        if (mode == CalendarMode.SCHEDULE || gridMode) Modifier else Modifier.pointerInput(mode) {
+                                            var dragged = 0f
+                                            detectHorizontalDragGestures(
+                                                onDragStart = { dragged = 0f },
+                                                onDragEnd = { if (abs(dragged) > swipeThreshold) shift(if (dragged < 0) 1L else -1L) },
+                                            ) { _, dx -> dragged += dx }
+                                        }
+                                    ),
+                            ) { shownPage ->
+                                val selectedHere = if (selected in shownPage.start..shownPage.end) selected else shownPage.start
+                                when (shownPage.mode) {
+                                    CalendarMode.SCHEDULE -> ScheduleView(
+                                        tasks = tasks,
+                                        today = today,
+                                        target = selected,
+                                        jump = jumps,
+                                        range = shownPage.start..shownPage.end,
+                                        vm = vm,
+                                        onOpen = ::openEntry,
+                                        onOpenDay = { goTo(it); setMode(CalendarMode.DAY) },
+                                    )
+                                    CalendarMode.YEAR -> {
+                                        val entries = remember(tasks, shownPage) { calendarEntries(tasks, shownPage.start, shownPage.end) }
+                                        YearGrid(shownPage.start.year, today, entries, first) { month ->
+                                            selectedEpoch = (if (YearMonth.from(today) == month) today else month.atDay(1)).toEpochDay()
+                                            setMode(CalendarMode.MONTH)
+                                        }
+                                    }
+                                    CalendarMode.MONTH -> {
+                                        val entries = remember(tasks, shownPage) { calendarEntries(tasks, shownPage.start, shownPage.end) }
+                                        MonthChips(
+                                            month = shownPage.month ?: YearMonth.from(selectedHere),
+                                            today = today,
+                                            entries = entries,
+                                            first = first,
+                                            weekNumbers = settings.weekNumbers,
+                                            dimPast = settings.dimPast,
+                                            onOpenDay = { day -> goTo(day); setMode(CalendarMode.DAY) },
+                                        )
+                                    }
+                                    CalendarMode.WEEK, CalendarMode.THREE_DAYS, CalendarMode.DAY -> {
+                                        val (days, paging) = gridDays(shownPage, settings.showWeekends)
+                                        val entries = remember(tasks, days.first(), days.last()) { calendarEntries(tasks, days.first(), days.last()) }
+                                        TimeGrid(
+                                            days = days,
+                                            paging = paging,
+                                            today = today,
+                                            entries = entries,
+                                            draft = quick,
+                                            settings = settings,
+                                            bottomInset = if (quick != null) 300.dp else 0.dp,
+                                            actions = GridActions(
+                                                onOpen = ::openEntry,
+                                                onOpenDay = if (shownPage.mode == CalendarMode.DAY) null else ({ day ->
+                                                    goTo(day)
+                                                    setMode(CalendarMode.DAY)
+                                                }),
+                                                onAddAt = { day, time -> addAt(day, time) },
+                                                onShift = { entry, s, e ->
+                                                    val moved = entry.task.shifted(entry.occurrence, s, e)
+                                                    if (entry.task.isEvent && entry.task.repeatRule != null) pendingShift = PendingShift(entry, moved)
+                                                    else applyShift(entry, moved, SeriesScope.ALL)
+                                                },
+                                                onToggleDone = vm::toggleDone,
+                                                onZoom = appSettings::setHourHeight,
+                                                onDropTask = ::scheduleTask,
+                                                onHold = { at ->
+                                                    val inside = at != null && inPanel(at)
+                                                    if (inside != overPanel) overPanel = inside
+                                                    inside
+                                                },
+                                                onUnplan = ::unplan,
+                                                onSwipe = { steps -> shift(steps.toLong()) },
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                            AnimatedVisibility(
+                                visible = arrangeOpen && gridMode && !beside,
+                                enter = expandVertically(Motion.soft()) + fadeIn(Motion.soft()),
+                                exit = shrinkVertically(Motion.softOut()) + fadeOut(Motion.softOut()),
+                            ) { panel(Modifier.fillMaxWidth().height(panelHeight)) }
+                        }
                         AnimatedVisibility(
-                            visible = monthPanel && mode != CalendarMode.YEAR,
-                            enter = expandVertically(Motion.soft()) + fadeIn(Motion.soft()),
-                            exit = shrinkVertically(Motion.softOut()) + fadeOut(Motion.softOut()),
-                        ) {
-                            MonthPanel(selected, today, tasks, first) { day ->
-                                goTo(day)
-                                monthPanel = false
-                            }
-                        }
-                        val gridMode = mode == CalendarMode.DAY || mode == CalendarMode.THREE_DAYS || mode == CalendarMode.WEEK
-                        AnimatedVisibility(visible = undatedPanel && gridMode) {
-                            UndatedTasks(undated, nav.openTask)
-                        }
-                        val swipeThreshold = with(LocalDensity.current) { 72.dp.toPx() }
-                        AnimatedContent(
-                            targetState = if (gridMode) page.copy(jump = gridJumps) else page,
-                            // The time grid moves its days itself: a new page only for a jump or another view.
-                            contentKey = { if (it.mode in GRID_MODES) it.mode to it.jump else it },
-                            transitionSpec = {
-                                when {
-                                    direction > 0 -> slideInHorizontally { it } togetherWith slideOutHorizontally { -it }
-                                    direction < 0 -> slideInHorizontally { -it } togetherWith slideOutHorizontally { it }
-                                    else -> fadeIn(Motion.soft()) togetherWith fadeOut(Motion.softOut())
-                                }
-                            },
-                            label = "calendar",
-                            modifier = Modifier
-                                .fillMaxSize()
-                                // Swipe left/right moves to the next/previous month or year (the time grid swipes itself).
-                                .then(
-                                    if (mode == CalendarMode.SCHEDULE || gridMode) Modifier else Modifier.pointerInput(mode) {
-                                        var dragged = 0f
-                                        detectHorizontalDragGestures(
-                                            onDragStart = { dragged = 0f },
-                                            onDragEnd = { if (abs(dragged) > swipeThreshold) shift(if (dragged < 0) 1L else -1L) },
-                                        ) { _, dx -> dragged += dx }
-                                    }
-                                ),
-                        ) { shownPage ->
-                            val selectedHere = if (selected in shownPage.start..shownPage.end) selected else shownPage.start
-                            when (shownPage.mode) {
-                                CalendarMode.SCHEDULE -> ScheduleView(
-                                    tasks = tasks,
-                                    today = today,
-                                    target = selected,
-                                    jump = jumps,
-                                    range = shownPage.start..shownPage.end,
-                                    vm = vm,
-                                    onOpen = ::openEntry,
-                                    onOpenDay = { goTo(it); setMode(CalendarMode.DAY) },
-                                )
-                                CalendarMode.YEAR -> {
-                                    val entries = remember(tasks, shownPage) { calendarEntries(tasks, shownPage.start, shownPage.end) }
-                                    YearGrid(shownPage.start.year, today, entries, first) { month ->
-                                        selectedEpoch = (if (YearMonth.from(today) == month) today else month.atDay(1)).toEpochDay()
-                                        setMode(CalendarMode.MONTH)
-                                    }
-                                }
-                                CalendarMode.MONTH -> {
-                                    val entries = remember(tasks, shownPage) { calendarEntries(tasks, shownPage.start, shownPage.end) }
-                                    MonthChips(
-                                        month = shownPage.month ?: YearMonth.from(selectedHere),
-                                        today = today,
-                                        entries = entries,
-                                        first = first,
-                                        weekNumbers = settings.weekNumbers,
-                                        dimPast = settings.dimPast,
-                                        onOpenDay = { day -> goTo(day); setMode(CalendarMode.DAY) },
-                                    )
-                                }
-                                CalendarMode.WEEK, CalendarMode.THREE_DAYS, CalendarMode.DAY -> {
-                                    val (days, paging) = gridDays(shownPage, settings.showWeekends)
-                                    val entries = remember(tasks, days.first(), days.last()) { calendarEntries(tasks, days.first(), days.last()) }
-                                    TimeGrid(
-                                        days = days,
-                                        paging = paging,
-                                        today = today,
-                                        entries = entries,
-                                        draft = quick,
-                                        settings = settings,
-                                        bottomInset = if (quick != null) 300.dp else 0.dp,
-                                        actions = GridActions(
-                                            onOpen = ::openEntry,
-                                            onOpenDay = if (shownPage.mode == CalendarMode.DAY) null else ({ day ->
-                                                goTo(day)
-                                                setMode(CalendarMode.DAY)
-                                            }),
-                                            onAddAt = { day, time -> addAt(day, time) },
-                                            onShift = { entry, s, e ->
-                                                val moved = entry.task.shifted(entry.occurrence, s, e)
-                                                if (entry.task.isEvent && entry.task.repeatRule != null) pendingShift = PendingShift(entry, moved)
-                                                else applyShift(entry, moved, SeriesScope.ALL)
-                                            },
-                                            onToggleDone = vm::toggleDone,
-                                            onZoom = appSettings::setHourHeight,
-                                            onDropTask = ::scheduleTask,
-                                            onSwipe = { steps -> shift(steps.toLong()) },
-                                        ),
-                                    )
-                                }
-                            }
-                        }
+                            visible = arrangeOpen && gridMode && beside,
+                            enter = expandHorizontally(Motion.soft(), Alignment.End) + fadeIn(Motion.soft()),
+                            exit = shrinkHorizontally(Motion.softOut(), Alignment.End) + fadeOut(Motion.softOut()),
+                        ) { panel(Modifier.width(ARRANGE_WIDTH).fillMaxHeight()) }
                     }
                     // The quick card covers only the bottom: the new block stays in sight above it.
                     AnimatedVisibility(

@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cssColor, INBOX_ID, type Task } from "../data/model";
 import { dueDay } from "../domain/dates";
+import { splitListName } from "../domain/listIcon";
 import { isCountdown, isDone } from "../domain/tasks";
 import { useData, useLocal, useToday } from "./context";
+import { Check } from "./common";
 import { PRIORITY_CATEGORY, formatDay } from "./format";
 import { Icon } from "./icons";
 
@@ -12,21 +14,21 @@ export const TASK_DRAG = "text/x-tiktak-task";
 export const FROM_CALENDAR = "text/x-tiktak-from-calendar";
 
 type GroupBy = "list" | "tag" | "priority";
-type Scope = "unplanned" | "all";
+type Scope = "undated" | "unplanned" | "all";
 const GROUP_ROWS = 100;
 
-interface Group { key: string; title: string; color?: string; tasks: Task[] }
+interface Group { key: string; title: string; icon?: string | null; color?: string; tasks: Task[] }
 
 /**
  * Tasks to place on the calendar, as TickTick's "Arrange tasks": by list, tag or priority. A task
- * is dragged onto a time of the grid or into the all-day row. "Без времени" leaves out what already
- * has a time, so what is left to plan is what is shown.
+ * is dragged onto a time of the grid or into the all-day row. Shown are the tasks without a day ("Без даты"):
+ * those with a day but no time already wait in the all-day row; "Без времени" adds them here too.
  */
 export function ArrangePanel({ onOpen, onClose, onUnplan }: { onOpen: (t: Task, at: DOMRect) => void; onClose: () => void; onUnplan: (taskId: string) => void }) {
-  const { store } = useData();
+  const { store, actions, toast } = useData();
   const today = useToday();
   const [by, setBy] = useLocal<GroupBy>("arrange.by", "list");
-  const [scope, setScope] = useLocal<Scope>("arrange.scope", "unplanned");
+  const [scope, setScope] = useLocal<Scope>("arrange.scope", "undated");
   const [hiddenLists, setHiddenLists] = useLocal<string[]>("arrange.hiddenLists", []);
   const [collapsed, setCollapsed] = useLocal<string[]>("arrange.collapsed", []);
   const [expanded, setExpanded] = useState<string[]>([]);
@@ -40,11 +42,11 @@ export function ArrangePanel({ onOpen, onClose, onUnplan }: { onOpen: (t: Task, 
   const groups = useMemo((): Group[] => {
     const hidden = new Set(hiddenLists);
     const open = store.live("tasks").filter((t) => !t.parentId && !isDone(t) && !t.isEvent && !isCountdown(t) && !hidden.has(t.listId) &&
-      (scope === "all" || t.dueAt == null || !!t.isAllDay))
+      (scope === "all" || t.dueAt == null || (scope === "unplanned" && !!t.isAllDay)))
       .sort((a, b) => a.sortOrder - b.sortOrder);
     if (by === "list") {
       return lists.filter((l) => !hidden.has(l.id)).map((l) => ({
-        key: `list:${l.id}`, title: listName(l), color: cssColor(l.color), tasks: open.filter((t) => t.listId === l.id),
+        key: `list:${l.id}`, title: splitListName(listName(l)).text, icon: splitListName(listName(l)).icon, color: cssColor(l.color), tasks: open.filter((t) => t.listId === l.id),
       })).filter((g) => g.tasks.length);
     }
     if (by === "priority") {
@@ -69,10 +71,11 @@ export function ArrangePanel({ onOpen, onClose, onUnplan }: { onOpen: (t: Task, 
     const color = colorOf(t, group);
     return (
       <div key={t.id}>
-        <div className="arr-row" draggable={depth === 0} style={{ marginLeft: depth * 14, background: `color-mix(in srgb, ${color} 55%, var(--bg))` }}
+        <div className="arr-row" draggable={depth === 0} style={{ marginLeft: depth * 14, background: `color-mix(in srgb, ${color} 30%, var(--bg))`, boxShadow: `inset 3px 0 0 ${color}` }}
           title={depth === 0 ? "Перетащите на нужное время" : t.title}
           onDragStart={(e) => { e.dataTransfer.setData(TASK_DRAG, t.id); e.dataTransfer.effectAllowed = "move"; }}
           onClick={(ev) => onOpen(t, ev.currentTarget.getBoundingClientRect())}>
+          <Check done={false} priority={t.priority} onToggle={() => toast({ text: `«${t.title}» выполнена`, undo: actions.setDone(t, true) })} />
           <span className="arr-title">{t.title || "(без названия)"}</span>
           {day && <span className="arr-day">{formatDay(day, today)}</span>}
           {subs.length > 0 && (
@@ -128,12 +131,13 @@ export function ArrangePanel({ onOpen, onClose, onUnplan }: { onOpen: (t: Task, 
           ))}
         </ListFilter>
         <select className="field" aria-label="Какие задачи" value={scope} onChange={(e) => setScope(e.target.value as Scope)}>
+          <option value="undated">Без даты</option>
           <option value="unplanned">Без времени</option>
           <option value="all">Все открытые</option>
         </select>
       </div>
       <div className="arrange-body">
-        {!groups.length && <div className="muted small" style={{ padding: 12 }}>{scope === "unplanned" ? "Все задачи уже распланированы" : "Задач нет"}</div>}
+        {!groups.length && <div className="muted small" style={{ padding: 12 }}>{scope === "all" ? "Задач нет" : "Все задачи уже распланированы"}</div>}
         {groups.map((g) => {
           const shut = collapsed.includes(g.key);
           const limit = shown[g.key] ?? GROUP_ROWS;
@@ -141,6 +145,7 @@ export function ArrangePanel({ onOpen, onClose, onUnplan }: { onOpen: (t: Task, 
             <section key={g.key}>
               <button className="group-head" aria-expanded={!shut} onClick={() => setCollapsed(shut ? collapsed.filter((k) => k !== g.key) : [...collapsed, g.key])}>
                 <Icon name={shut ? "right" : "left"} size={14} />
+                {g.icon ? <span aria-hidden>{g.icon}</span> : g.color && <span className="arr-dot" style={{ background: g.color }} />}
                 <span className="arr-group">{g.title}</span>
                 <span className="count">{g.tasks.length}</span>
               </button>

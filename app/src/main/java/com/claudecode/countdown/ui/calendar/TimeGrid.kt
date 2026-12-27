@@ -2,6 +2,11 @@ package com.claudecode.countdown.ui.calendar
 
 import androidx.compose.runtime.snapshotFlow
 import com.claudecode.countdown.domain.calendarTitle
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.claudecode.countdown.domain.isVirtual
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
@@ -140,11 +145,21 @@ internal class GridActions(
     val onToggleDone: (Task) -> Unit,
     /** The pinch zoom settled on a new hour height (dp). */
     val onZoom: (Int) -> Unit,
-    /** A task from the "Без даты" strip was dropped on [day] at [minute]. */
-    val onDropTask: ((taskId: String, day: LocalDate, minute: Int) -> Unit)? = null,
+    /** A task was dropped on [day] at [minute] of the grid, or (null) on that day of the all-day strip. */
+    val onDropTask: ((taskId: String, day: LocalDate, minute: Int?) -> Unit)? = null,
+    /** A held task is at this point of the screen (null: let go); true when that is over the panel. */
+    val onHold: (Offset?) -> Boolean = { false },
+    /** A held task was let go over the panel. */
+    val onUnplan: (taskId: String) -> Unit = {},
     /** A swipe settled this many steps forward (negative: back), see [GridPaging.step]. */
     val onSwipe: (steps: Int) -> Unit = {},
 )
+
+/** A plain task (not an event, a countdown, a holiday or a future repeat): it can move between the zones. */
+private val CalendarEntry.isPlainTask: Boolean get() = !task.happens && !task.isVirtual && !projected
+
+/** Where a held block is: over the hours, the all-day strip or the panel of undated tasks. */
+private enum class Zone { GRID, ALL_DAY, PANEL }
 
 /** A block being moved ([resize] false) or stretched, with how far it went so far. */
 private data class Drag(
@@ -168,6 +183,7 @@ private data class Drag(
  * the quarter hour tapped; a swipe moves the days along with the finger; a long press moves a
  * block (or stretches it from its bottom edge) in steps of 15 minutes; two fingers zoom the hours.
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun TimeGrid(
     /** All drawn days: the visible ones and, around them, the ones a swipe brings in (see [paging]). */
@@ -232,6 +248,11 @@ internal fun TimeGrid(
     val labelWidth = HOUR_LABEL_WIDTH + if (secondZone != null) ZONE_LABEL_WIDTH else 0.dp
 
     var drag by remember { mutableStateOf<Drag?>(null) }
+    // The three zones of a task: a time, a day without a time (the strip), no day (the panel).
+    var heldOver by remember { mutableStateOf(Zone.GRID) }
+    var stripBounds by remember { mutableStateOf<Rect?>(null) }
+    var stripOpen by rememberSaveable { mutableStateOf(false) }
+    var overStrip by remember { mutableStateOf(false) }
     // Speed of the scroll while a dragged block is held near the top or bottom edge (px per frame).
     var edgeSpeed by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(drag != null) {
@@ -260,6 +281,14 @@ internal fun TimeGrid(
         val columnPxNow by rememberUpdatedState(columnPx)
         val stripWidth = columnWidth * days.size
         val leadPx = columnPx * paging.lead
+
+        // Where a task carried from the panel or the strip would land in the grid.
+        var gridOrigin by remember { mutableStateOf<Offset?>(null) }
+        var dropAt by remember { mutableStateOf<Pair<LocalDate, Int>?>(null) }
+        val shownDays by rememberUpdatedState(shown)
+        val hourPxNow by rememberUpdatedState(hourPx)
+        val labelPxNow by rememberUpdatedState(with(density) { labelWidth.toPx() })
+        val dropOnGrid by rememberUpdatedState(actions.onDropTask)
 
         fun settle(velocity: Float) {
             val p = pagingNow
@@ -333,30 +362,103 @@ internal fun TimeGrid(
                 }
             }
             val draftAllDay = draft != null && (draft.time.allDay || !draft.timed)
-            if (allDay.any { it.isNotEmpty() } || draftAllDay) {
-                Row(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
-                    Text(
-                        "весь\nдень",
-                        modifier = Modifier.width(labelWidth).padding(start = 8.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = scheme.onSurfaceVariant,
-                    )
-                    val fits = if (paging.visible == 1) 4 else 2
-                    Box(Modifier.weight(1f).clipToBounds()) {
+            // With the panel open, or a task in the hand, the strip stays as a place to drop on.
+            val heldTask = drag?.let { !it.resize && it.entry.isPlainTask } == true
+            if (allDay.any { it.isNotEmpty() } || draftAllDay || settings.arrangeOpen || heldTask) {
+                val roomy = columnWidth * paging.visible >= 600.dp
+                val fits = if (stripOpen) Int.MAX_VALUE else if (roomy) 6 else if (paging.visible == 1) 4 else 3
+                val hidden = allDay.subList(paging.lead, paging.lead + paging.visible).maxOf { it.size } - fits
+                val dropTask by rememberUpdatedState(actions.onDropTask)
+                val shownNow by rememberUpdatedState(shown)
+                val stripTarget = remember {
+                    object : DragAndDropTarget {
+                        override fun onEntered(event: DragAndDropEvent) { overStrip = true }
+                        override fun onExited(event: DragAndDropEvent) { overStrip = false }
+                        override fun onEnded(event: DragAndDropEvent) { overStrip = false }
+                        override fun onDrop(event: DragAndDropEvent): Boolean {
+                            overStrip = false
+                            val id = event.taskId() ?: return false
+                            val left = stripBounds?.left ?: return false
+                            val column = ((event.toAndroidDragEvent().x - left) / columnPxNow).toInt().coerceIn(0, shownNow.lastIndex)
+                            dropTask?.invoke(id, shownNow[column], null)
+                            return true
+                        }
+                    }
+                }
+                val lit = overStrip || heldOver == Zone.ALL_DAY
+                Row(Modifier.fillMaxWidth().padding(bottom = 4.dp).heightIn(max = if (roomy) 260.dp else 170.dp)) {
+                    Column(
+                        Modifier.width(labelWidth).clip(RoundedCornerShape(8.dp))
+                            .then(if (hidden > 0 || stripOpen) Modifier.clickable { stripOpen = !stripOpen } else Modifier)
+                            .padding(start = 8.dp),
+                    ) {
+                        Text("весь\nдень", style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                        if (hidden > 0 || stripOpen) {
+                            Text(if (stripOpen) "скрыть" else "ещё $hidden", style = MaterialTheme.typography.labelSmall, color = scheme.primary, maxLines = 1)
+                        }
+                    }
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .heightIn(min = 30.dp)
+                            .onGloballyPositioned { stripBounds = it.boundsInRoot() }
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (lit) scheme.primary.copy(alpha = 0.18f) else Color.Transparent)
+                            .then(if (dropTask == null) Modifier else Modifier.dragAndDropTarget(shouldStartDragAndDrop = { it.carriesTask() }, target = stripTarget))
+                            .then(if (stripOpen) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+                    ) {
                         Row(Modifier.dayStrip(stripWidth, leadPx) { swipePx }) {
                             days.forEachIndexed { i, day ->
                                 val list = allDay[i]
                                 Column(Modifier.width(columnWidth).padding(horizontal = 1.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     if (draftAllDay && day in draft!!.time.startDate..maxOf(draft.time.startDate, draft.time.endDate)) DraftChip(draft)
-                                    for (e in list.take(fits)) AllDayChip(e, now, settings.dimPast, actions.onOpen)
-                                    if (list.size > fits) Text("+${list.size - fits}", style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                                    for (e in list.take(fits)) AllDayChip(e, now, settings.dimPast, showCheck = columnWidth >= 84.dp, narrow = columnWidth < 170.dp, actions)
+                                    if (list.size > fits) {
+                                        Text(
+                                            "+${list.size - fits}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = scheme.primary,
+                                            modifier = Modifier.fillMaxWidth().clickable { stripOpen = true }.padding(horizontal = 6.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            Box(Modifier.fillMaxWidth().weight(1f).onSizeChanged { viewport = it.height }) {
+            // A task dragged from the panel or the all-day strip lands at the time under the finger. One target
+            // for the hours in sight: a day column reaches (undrawn) under the strip and the panel, and as a
+            // target of its own it took the drops meant for them.
+            val gridTarget = remember {
+                object : DragAndDropTarget {
+                    private fun at(event: DragAndDropEvent): Pair<LocalDate, Int>? {
+                        val origin = gridOrigin ?: return null
+                        val e = event.toAndroidDragEvent()
+                        val column = ((e.x - origin.x - labelPxNow) / columnPxNow).toInt().coerceIn(0, shownDays.lastIndex)
+                        val minute = snap(((e.y - origin.y + scroll.value) / hourPxNow * 60).roundToInt())
+                        return shownDays[column] to minute.coerceIn(0, MINUTES_PER_DAY - SNAP_MINUTES)
+                    }
+                    override fun onMoved(event: DragAndDropEvent) { at(event).let { if (it != dropAt) dropAt = it } }
+                    override fun onExited(event: DragAndDropEvent) { dropAt = null }
+                    override fun onEnded(event: DragAndDropEvent) { dropAt = null }
+                    override fun onDrop(event: DragAndDropEvent): Boolean {
+                        dropAt = null
+                        val id = event.taskId() ?: return false
+                        val (day, minute) = at(event) ?: return false
+                        dropOnGrid?.invoke(id, day, minute)
+                        return true
+                    }
+                }
+            }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .onSizeChanged { viewport = it.height }
+                    .onGloballyPositioned { gridOrigin = it.positionInRoot() }
+                    .then(if (actions.onDropTask == null) Modifier else Modifier.dragAndDropTarget(shouldStartDragAndDrop = { it.carriesTask() }, target = gridTarget)),
+            ) {
                 Row(
                     Modifier
                         .fillMaxSize()
@@ -396,7 +498,7 @@ internal fun TimeGrid(
                                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                                 drag = Drag(entry, resize, i)
                                             },
-                                            onDrag = { dx, dy, yInGrid ->
+                                            onDrag = { dx, dy, yInGrid, atRoot ->
                                                 drag = drag?.let { d ->
                                                     val dxPx = if (d.resize) 0f else d.dxPx + dx
                                                     d.copy(
@@ -413,12 +515,30 @@ internal fun TimeGrid(
                                                     y > viewport - edge -> 12f
                                                     else -> 0f
                                                 }
+                                                // Out of the hours: up to the strip (a day without a time) or onto the panel (no day).
+                                                val d = drag
+                                                if (d != null && !d.resize && d.entry.isPlainTask) {
+                                                    val zone = when {
+                                                        actions.onHold(atRoot) -> Zone.PANEL
+                                                        stripBounds?.contains(atRoot) == true -> Zone.ALL_DAY
+                                                        else -> Zone.GRID
+                                                    }
+                                                    if (zone != heldOver) heldOver = zone
+                                                    if (zone != Zone.GRID) edgeSpeed = 0f
+                                                }
                                             },
                                             onDragEnd = { commit ->
                                                 val d = drag
+                                                val zone = heldOver
                                                 drag = null
                                                 edgeSpeed = 0f
-                                                if (commit && d != null) {
+                                                heldOver = Zone.GRID
+                                                actions.onHold(null)
+                                                if (commit && d != null && zone == Zone.PANEL) {
+                                                    actions.onUnplan(d.entry.task.id)
+                                                } else if (commit && d != null && zone == Zone.ALL_DAY) {
+                                                    actions.onDropTask?.invoke(d.entry.task.id, days[(d.day + d.days).coerceIn(days.indices)], null)
+                                                } else if (commit && d != null) {
                                                     val minutes = d.snapped.toLong()
                                                     val shiftDays = d.days.toLong() * MINUTES_PER_DAY
                                                     if (minutes != 0L || d.days != 0) {
@@ -433,7 +553,24 @@ internal fun TimeGrid(
                                     }
                                 }
                                 // The block being dragged, drawn where it would land, with its new time.
-                                drag?.let { d -> DragPreview(d, hourHeight, columnWidth) }
+                                dropAt?.let { (day, minute) ->
+                                    Text(
+                                        clockText(minute),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = scheme.primary,
+                                        modifier = Modifier
+                                            .offset(x = columnWidth * days.indexOf(day).coerceAtLeast(0), y = hourHeight * (minute / 60f))
+                                            .width(columnWidth)
+                                            .height((hourHeight * (settings.eventMinutes / 60f)).coerceAtLeast(MIN_BLOCK_HEIGHT))
+                                            .padding(1.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(scheme.primary.copy(alpha = 0.18f))
+                                            .border(2.dp, scheme.primary, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
+                                if (heldOver == Zone.GRID) drag?.let { d -> DragPreview(d, hourHeight, columnWidth) }
                             }
                         }
                     }
@@ -538,7 +675,7 @@ private fun DayColumn(
     compact: Boolean,
     actions: GridActions,
     onDragStart: (CalendarEntry, resize: Boolean) -> Unit,
-    onDrag: (dx: Float, dy: Float, yInGrid: Float) -> Unit,
+    onDrag: (dx: Float, dy: Float, yInGrid: Float, atRoot: Offset) -> Unit,
     onDragEnd: (commit: Boolean) -> Unit,
     onSnapStep: () -> Unit,
     modifier: Modifier,
@@ -553,20 +690,6 @@ private fun DayColumn(
     val workStart = settings.workStart
     val workEnd = settings.workEnd
     val addAt by rememberUpdatedState(actions.onAddAt)
-    val dropTask by rememberUpdatedState(actions.onDropTask)
-    var topInRoot by remember { mutableFloatStateOf(0f) }
-    val hourPxHere = with(LocalDensity.current) { hourHeight.toPx() }
-    val dropTarget = remember(day, hourPxHere) {
-        object : DragAndDropTarget {
-            override fun onDrop(event: DragAndDropEvent): Boolean {
-                val id = event.taskId() ?: return false
-                val y = event.toAndroidDragEvent().y - topInRoot
-                val minute = snap((y / hourPxHere * 60).roundToInt()).coerceIn(0, MINUTES_PER_DAY - SNAP_MINUTES)
-                dropTask?.invoke(id, day, minute)
-                return true
-            }
-        }
-    }
     BoxWithConstraints(
         modifier
             .drawBehind {
@@ -584,14 +707,6 @@ private fun DayColumn(
                     drawRect(shade, Offset(0f, workEnd * perMinute), Size(size.width, size.height - workEnd * perMinute))
                 }
             }
-            // A task dragged from the "Без даты" strip lands at the quarter hour under the finger.
-            .onGloballyPositioned { topInRoot = it.positionInRoot().y }
-            .then(
-                if (dropTask == null) Modifier else Modifier.dragAndDropTarget(
-                    shouldStartDragAndDrop = { it.carriesTask() },
-                    target = dropTarget,
-                )
-            )
             // Free space: a new entry starting at the 5 minutes under the finger. Blocks take their own taps.
             .pointerInput(day) {
                 detectTapGestures { offset ->
@@ -608,6 +723,7 @@ private fun DayColumn(
             val indent = (NEST_INDENT * p.depth).coerceAtMost(lane / 2)
             val entry = p.item
             val past = settings.dimPast && entryEnd(entry) < now
+            val place = remember { arrayOfNulls<LayoutCoordinates>(1) }
             TimeBlockView(
                 entry = entry,
                 height = height,
@@ -621,6 +737,7 @@ private fun DayColumn(
                     .width(lane - indent)
                     .height(height)
                     .padding(horizontal = 1.dp, vertical = 1.dp)
+                    .onGloballyPositioned { place[0] = it }
                     .then(
                         // Projected repeats of tasks do not exist yet: nothing to move.
                         if (entry.projected && !entry.task.happens) Modifier else Modifier.pointerInput(entry) {
@@ -639,7 +756,8 @@ private fun DayColumn(
                                 change.consume()
                                 dyTotal += amount.y
                                 val blockTop = p.start / 60f * (heightPx / 24f)
-                                onDrag(amount.x, amount.y, blockTop + change.position.y)
+                                val atRoot = place[0]?.takeIf { it.isAttached }?.localToRoot(change.position) ?: Offset(-1f, -1f)
+                                onDrag(amount.x, amount.y, blockTop + change.position.y, atRoot)
                                 val step = snap((dyTotal / (heightPx / 24f) * 60).roundToInt())
                                 if (step != lastStep) {
                                     lastStep = step
@@ -799,32 +917,47 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.hatch(color: Color)
     }
 }
 
-/** An all-day entry above the time scale: one line, filled like the blocks below. */
+/**
+ * An all-day entry above the time scale: one line, filled like the blocks below. A task has a box to
+ * tick ([showCheck]: the day is wide enough) and, held, can be carried to a time or to the panel.
+ * In a [narrow] column "Просрочено" would leave no room for the title: an exclamation mark stands for it.
+ */
 @Composable
-private fun AllDayChip(entry: CalendarEntry, now: Long, dimPast: Boolean, onOpen: (CalendarEntry) -> Unit) {
+private fun AllDayChip(entry: CalendarEntry, now: Long, dimPast: Boolean, showCheck: Boolean, narrow: Boolean, actions: GridActions) {
     val task = entry.task
     val color = entryColor(task)
     val event = task.happens
     val scheme = MaterialTheme.colorScheme
     val past = dimPast && entryEnd(entry) < now
-    Text(
-        (if (task.id in LocalOverdue.current) "Просрочено: " else "") + entryTitle(entry),
-        modifier = Modifier
+    val check = showCheck && entry.isPlainTask
+    Row(
+        Modifier
             .fillMaxWidth()
+            .then(
+                if (entry.isPlainTask && actions.onDropTask != null) Modifier.taskDragSource(task.id, planned = true) { actions.onOpen(entry) }
+                else Modifier.clickable { actions.onOpen(entry) }
+            )
             .heightIn(min = 20.dp)
             .alpha(if (past) 0.55f else 1f)
             .clip(RoundedCornerShape(6.dp))
             .background(if (event) color else color.copy(alpha = 0.25f))
+            .then(if (event) Modifier else Modifier.drawBehind { drawRect(color, size = Size(3.dp.toPx(), size.height)) })
             .then(if (task.eventType == EventType.AWAY.name) Modifier.drawWithContent { hatch(textOn(color).copy(alpha = 0.25f)); drawContent() } else Modifier)
-            .clickable { onOpen(entry) }
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        style = MaterialTheme.typography.labelSmall,
-        fontWeight = FontWeight.Medium,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        color = if (event) textOn(color) else scheme.onSurface,
-        textDecoration = if (task.isDone && !event) TextDecoration.LineThrough else null,
-    )
+            .padding(start = if (check) 3.dp else 6.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (check) PriorityCheckbox(task.isDone, task.priority, { actions.onToggleDone(task) }, small = true, modifier = Modifier.size(22.dp))
+        Text(
+            (if (task.id !in LocalOverdue.current) "" else if (narrow) "! " else "Просрочено: ") + entryTitle(entry),
+            modifier = Modifier.padding(vertical = 2.dp),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            color = if (event) textOn(color) else scheme.onSurface,
+            textDecoration = if (task.isDone && !event) TextDecoration.LineThrough else null,
+        )
+    }
 }
 
 @Composable

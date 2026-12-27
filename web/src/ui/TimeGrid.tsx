@@ -20,7 +20,7 @@ const CLICK_PX = 6;
 /** Blocks lower than this show one centred line. */
 const SHORT_PX = 28;
 /** All-day entries shown per day before "+N". */
-const ALL_DAY_ROWS = 2;
+const ALL_DAY_ROWS = 6;
 export const DEFAULT_HOUR_PX = 64;
 export const MIN_HOUR_PX = 32;
 export const MAX_HOUR_PX = 160;
@@ -126,12 +126,15 @@ interface BlockActions {
 
 const EMPTY: CalendarEntry[] = [];
 
-/** Lights the panel up while a block can be dropped on it. */
-function markPanel(panel: HTMLElement | null) {
-  const el = document.querySelector<HTMLElement>(".arrange");
-  if (!el) return;
-  if (panel === el) el.dataset.drop = "1";
-  else delete el.dataset.drop;
+/** The all-day row under the pointer: a task dropped there keeps its day and loses its time. */
+const allDayAt = (x: number, y: number) => (document.elementFromPoint(x, y) as HTMLElement | null)?.closest?.(".allday-row") as HTMLElement | null;
+
+/** Lights up the panel or the all-day row while a block can be dropped on it. */
+function markZone(zone: HTMLElement | null) {
+  document.querySelectorAll<HTMLElement>(".arrange, .allday-row").forEach((el) => {
+    if (zone === el) el.dataset.drop = "1";
+    else delete el.dataset.drop;
+  });
 }
 const wrap = (m: number) => ((m % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY;
 
@@ -308,15 +311,17 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
       const moved = drag.moved || Math.abs(e.clientY - drag.y) > 4 || Math.abs(e.clientX - drag.x) > 4;
       if (moved) dragging.current = true;
       const copy = drag.mode === "move" && copyKey(e);
-      markPanel(moved && drag.mode === "move" && canUnplan(drag.entry) ? panelAt(e.clientX, e.clientY) : null);
+      markZone(moved && drag.mode === "move" && canUnplan(drag.entry) ? panelAt(e.clientX, e.clientY) ?? allDayAt(e.clientX, e.clientY) : null);
       if (dMin !== drag.dMin || dDay !== drag.dDay || moved !== drag.moved || copy !== drag.copy) setDrag({ ...drag, dMin, dDay, moved, copy });
     };
     const up = (e: PointerEvent) => {
       const shift = drag.dDay * MINUTES_PER_DAY + drag.dMin;
-      markPanel(null);
+      markZone(null);
       // Over the panel only a task is taken; an event dropped there stays where it was.
       const onPanel = drag.moved && drag.mode === "move" && !!panelAt(e.clientX, e.clientY);
+      const onAllDay = drag.moved && drag.mode === "move" && canUnplan(drag.entry) && !copyKey(e) && !!allDayAt(e.clientX, e.clientY);
       if (onPanel && canUnplan(drag.entry)) onUnplan(drag.entry.task.id);
+      else if (onAllDay) onDropTask(drag.entry.task.id, days[index + drag.dDay], null);
       else if (!onPanel && drag.moved && shift !== 0) {
         if (drag.mode === "move" && copyKey(e)) onCopy(drag.entry, shift);
         else onShift(drag.entry, drag.mode === "move" ? shift : 0, shift);
@@ -327,7 +332,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
     };
     // The browser took the gesture over: nothing was dropped, so nothing moves.
     const cancel = () => {
-      markPanel(null);
+      markZone(null);
       setDrag(null);
       setTimeout(() => { dragging.current = false; }, 50);
     };
@@ -476,8 +481,8 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
           </div>
         ))}
       </div>
-      {(hasAllDay || carrying) && (
-        <div className="allday-row">
+      {(hasAllDay || carrying || (drag?.moved && canUnplan(drag.entry))) && (
+        <div className={`allday-row ${allDayOpen ? "open" : ""}`}>
           <div className="gutter">
             весь день
             {hidden > 0 && <button className="more-link" onClick={() => setAllDayOpen(!allDayOpen)}>{allDayOpen ? "свернуть" : `+${hidden}`}</button>}

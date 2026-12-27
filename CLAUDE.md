@@ -2,7 +2,8 @@
 
 Android-приложение «Tik Tak» — клон TickTick, выросший из «Обратного отсчёта».
 Kotlin 2.0, Jetpack Compose, Room, Flow/ViewModel, ручной DI (`AppContainer`), Glance-виджеты.
-Статус на 2026-12-15: выпущен `build-65` и сайт — короткие блоки (15 минут) одной строкой посередине; ранее на сайте карточка нового события
+Статус на 2026-12-22: выпущен `build-67` и сайт — задача справа от списка на планшете (`ui/detail/TaskPane.kt`, от 1100 dp),
+второй пояс и рабочие часы на сайте (`web/src/domain/zones.ts`). Ранее `build-65` — короткие блоки (15 минут) одной строкой посередине; ранее на сайте карточка нового события
 без рывка. Ранее `build-63` (BACKLOG A15: масштаб без шлейфов, событие сразу задачей, задача из календаря в панель). Ранее `build-61` — правки по снимкам TickTick (BACKLOG A14): бледное прошедшее, шаг 5 минут,
 компактная карточка сбоку, меню «⋯» задачи, значки списков, подзадачи с датой в календаре, Ctrl и Shift с мышью.
 Ранее `build-57` — выгрузка событий Tik Tak в календарь телефона (Google Календарь, часы;
@@ -88,7 +89,8 @@ https://dstpnklen20-hue.github.io/countdown-widget/ . `tasks` = `main`.
   (`CalendarEntry.start/end/part`, сон через полночь — на двух днях), раскладка блоков — `layoutBlocks` (lane + depth).
   Экраны: `ui/calendar/` (`CalendarScreen` — режимы, меню ☰ со слоями, перенос; `TimeGrid` — шкала, щипок,
   перетаскивание; `MonthView`; `Schedule`; `QuickCreate` — карточка и разбор текста; `EventEditScreen`,
-  `EventDetails`, `CalendarSettings`, `CalendarSearch`, `Undated`), `EventTime` и пикеры — `ui/EventEditor.kt`.
+  `EventDetails`, `CalendarSettings`, `CalendarSearch`, `ArrangePanel` — задачи без даты,
+  группы в `domain/Arrange.kt`), `EventTime` и пикеры — `ui/EventEditor.kt`.
   v6: место, календарь (`calendars`, `CalendarLayer.PERSONAL_ID`), исключения серии (`exDates`, `seriesId`,
   логика в `domain/Series.kt`: «только это / последующие / все»), `eventType`, `Reminder.kind` (будильник →
   `reminders/AlarmActivity`). Праздники и дни рождения — не хранятся (`domain/Holidays.kt`, id `virtual:`).
@@ -185,6 +187,8 @@ https://dstpnklen20-hue.github.io/countdown-widget/ . `tasks` = `main`.
   `rememberKeyboardOpen()` (нижняя панель прячется при наборе).
 - Жест в `pointerInput(Unit)` видит старые значения: ключевать по тому, от чего он зависит (вид календаря).
 - Пустой коммит не запускает сборку APK (paths-ignore). Случайно упавший тест на сервере — кнопка «Re-run failed jobs» в GitHub (2026-12-15: сборка 65 упала на тестах, повтор прошёл; какой тест — не выяснено, локально 6 из 6 проходят).
+- Цель перетаскивания (`dragAndDropTarget`) ловит и там, где её не видно (обрезана или уехала под соседа): в `TimeGrid` она одна
+  на видимую сетку, а не на колонку дня.
 - Автотест на эмуляторе перетаскивания: `input motionevent DOWN … sleep 1 … MOVE … UP` в одной `adb shell`.
 
 ## Бэклог
