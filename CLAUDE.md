@@ -89,7 +89,8 @@ https://dstpnklen20-hue.github.io/countdown-widget/ . `tasks` = `main`.
   (`CalendarEntry.start/end/part`, сон через полночь — на двух днях), раскладка блоков — `layoutBlocks` (lane + depth).
   Экраны: `ui/calendar/` (`CalendarScreen` — режимы, меню ☰ со слоями, перенос; `TimeGrid` — шкала, щипок,
   перетаскивание; `MonthView`; `Schedule`; `QuickCreate` — карточка и разбор текста; `EventEditScreen`,
-  `EventDetails`, `CalendarSettings`, `CalendarSearch`, `Undated`), `EventTime` и пикеры — `ui/EventEditor.kt`.
+  `EventDetails`, `CalendarSettings`, `CalendarSearch`, `ArrangePanel` — задачи без даты,
+  группы в `domain/Arrange.kt`), `EventTime` и пикеры — `ui/EventEditor.kt`.
   v6: место, календарь (`calendars`, `CalendarLayer.PERSONAL_ID`), исключения серии (`exDates`, `seriesId`,
   логика в `domain/Series.kt`: «только это / последующие / все»), `eventType`, `Reminder.kind` (будильник →
   `reminders/AlarmActivity`). Праздники и дни рождения — не хранятся (`domain/Holidays.kt`, id `virtual:`).
@@ -186,6 +187,8 @@ https://dstpnklen20-hue.github.io/countdown-widget/ . `tasks` = `main`.
   `rememberKeyboardOpen()` (нижняя панель прячется при наборе).
 - Жест в `pointerInput(Unit)` видит старые значения: ключевать по тому, от чего он зависит (вид календаря).
 - Пустой коммит не запускает сборку APK (paths-ignore). Случайно упавший тест на сервере — кнопка «Re-run failed jobs» в GitHub (2026-12-15: сборка 65 упала на тестах, повтор прошёл; какой тест — не выяснено, локально 6 из 6 проходят).
+- Цель перетаскивания (`dragAndDropTarget`) ловит и там, где её не видно (обрезана или уехала под соседа): в `TimeGrid` она одна
+  на видимую сетку, а не на колонку дня.
 - Автотест на эмуляторе перетаскивания: `input motionevent DOWN … sleep 1 … MOVE … UP` в одной `adb shell`.
 
 ## Бэклог
