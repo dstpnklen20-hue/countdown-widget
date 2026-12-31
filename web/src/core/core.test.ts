@@ -203,6 +203,32 @@ group("QuickAddParser", () => {
     expect(p("отчёт 1.12").date).toBe("2026-12-01");
     expect(p("к 1.5 отчёт").date).toBe("2027-05-01");
   });
+
+  test("a time before a place keeps its minutes", () => {
+    const flat = p("завтра в 12:30 квартиру показать");
+    expect(flat.title).toBe("квартиру показать");
+    expect(flat.time).toBe(12 * 60 + 30);
+    expect(p("завтра в 10 комнату убрать").time).toBe(10 * 60);
+    expect(p("собрание в 5 школе").time).toBeNull();
+  });
+
+  test("an amount after на is a length", () => {
+    const gym = p("Тренировка в 23 на 1.5 часа");
+    expect([gym.title, gym.durationMinutes, gym.date]).toEqual(["Тренировка", 90, "2026-09-28"]);
+    expect(p("на 15.01 маму записать").date).toBe("2027-01-15");
+    expect(p("на 1.5 маму записать").date).toBe("2027-05-01");
+  });
+
+  test("a span with a repeat or a time limits the repeat", () => {
+    const pills = p("пить таблетки каждый день с 5 по 15 января");
+    expect([pills.title, pills.date, pills.endDate, toRRule(pills.repeat!)]).toEqual(["пить таблетки", "2027-01-05", null, "FREQ=DAILY;UNTIL=20270115"]);
+    const course = p("с 5 по 15 января в 9 утра процедуры");
+    expect([toRRule(course.repeat!), course.time]).toEqual(["FREQ=DAILY;UNTIL=20270115", 9 * 60]);
+    // The 9th is a Saturday: "on weekdays" begins on Monday.
+    expect(p("по будням с 9 по 15 января смена").date).toBe("2027-01-11");
+    expect(toRRule(p("в субботу и воскресенье в 10 тренировка").repeat!)).toBe("FREQ=DAILY;UNTIL=20261004");
+    expect(toRRule(p("каждую неделю в субботу и воскресенье в 10 бассейн").repeat!)).toBe("FREQ=WEEKLY;BYDAY=SA,SU");
+  });
   test("a word before a date goes with it", () => {
     const gift = p("Подарок к 8 марта");
     expect(gift.title).toBe("Подарок");

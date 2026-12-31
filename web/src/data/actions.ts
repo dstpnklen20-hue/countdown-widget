@@ -4,8 +4,8 @@ import { daysBetween, plusDays, toEpochDay } from "../core/date";
 import { QuickAddParser } from "../core/quickAdd";
 import { parseRule, toRRule } from "../core/repeatRule";
 import { type Due, allDayDue, dueDay, nowMinute, timedDue, todayDate } from "../domain/dates";
-import { type SeriesScope, atOccurrence, deleteFromSeries, editSeries, movedRule } from "../domain/series";
-import { type FilterKey, durationMinutes, nextOccurrence, skippedDays, toExDates } from "../domain/tasks";
+import { type SeriesScope, atOccurrence, deleteFromSeries, editSeries, movedRule, ruleFromStart } from "../domain/series";
+import { type FilterKey, daysLater, durationMinutes, nextOccurrence, skippedDays, toExDates } from "../domain/tasks";
 import {
   type Tag,
   type CalendarLayer, type ChecklistItem, type Kind, type Tables, type Folder, type Section, type Habit, INBOX_ID, PERSONAL_CALENDAR_ID, type Reminder, type Task, type TaskList,
@@ -17,7 +17,7 @@ export interface ReminderSpec { offsetMinutes: number; kind: Reminder["kind"] }
 
 /** Colour of the "Личное" calendar the app seeds (DatabaseSeeder.PERSONAL_CALENDAR_COLOR). */
 const PERSONAL_CALENDAR_COLOR = 0xff039be5 | 0;
-import { type IcsItem, nameUuid } from "./ics";
+import { type IcsItem, importedOver, nameUuid } from "./ics";
 import type { Rows } from "./store";
 
 /**
@@ -101,22 +101,25 @@ export class Actions {
     // "с 15 до 17" or "2 часа": the task lasts from its start to its end.
     const length = parsed.time == null ? null
       : parsed.endTime != null ? (parsed.endTime - parsed.time + 1440) % 1440 || null : parsed.durationMinutes;
-    const lasts = due && !due.isAllDay && length != null && length < 1440 ? length : null;
+    // A countdown runs to the start of what it counts to, once.
+    const countdown = filter === "countdowns";
+    const lasts = !countdown && due && !due.isAllDay && length != null && length < 1440 ? length : null;
+    const lastDay = countdown ? null : parsed.endDate;
     const filterTag = filter.startsWith("tag:") ? this.store.get("tags", filter.slice(4))?.name : undefined;
     const task = this.createTask(
-      {
+      ruleFromStart({
         // A list there is no such: its name stays in the title rather than vanish.
         title: [parsed.title, parsed.listName && !named ? `~${parsed.listName}` : ""].filter(Boolean).join(" ") || text.trim(),
         listId,
         sectionId: sectionId && this.store.get("sections", sectionId)?.listId === listId ? sectionId : null,
         priority: parsed.priority ?? 0,
-        startAt: lasts != null || parsed.endDate ? due!.at : null,
-        dueAt: due ? (parsed.endDate ? allDayDue(parsed.endDate).at : due.at + (lasts ?? 0) * 60_000) : null,
+        startAt: lasts != null || lastDay ? due!.at : null,
+        dueAt: due ? (lastDay ? allDayDue(lastDay).at : due.at + (lasts ?? 0) * 60_000) : null,
         isAllDay: due?.isAllDay ? 1 : 0,
         timeZone: due?.timeZone ?? null,
-        repeatRule: parsed.repeat ? toRRule(parsed.repeat) : null,
-        displayMode: filter === "countdowns" ? "COUNTDOWN" : "NORMAL",
-      },
+        repeatRule: parsed.repeat && !(countdown && parsed.repeat.until) ? toRRule(parsed.repeat) : null,
+        displayMode: countdown ? "COUNTDOWN" : "NORMAL",
+      }),
       [...new Set([...parsed.tags, ...(filterTag ? [filterTag] : [])])],
     );
     if (due && !due.isAllDay) this.addReminder(task.id, 0);
@@ -215,9 +218,13 @@ export class Actions {
       this.store.put("checklist_items", ...checked.map((c) => ({ ...c, checked: 0 as const })));
       undos.push(...checked.map((c) => this.undoOf("checklist_items", c)));
     }
-    const subtasks = this.store.live("tasks").filter((t) => t.parentId === task.id && t.status !== "OPEN");
+    // Dated subtasks move with the series: "Окна" of this Saturday's cleaning are next Saturday's now.
+    const days = daysBetween(dueDay(task)!, dueDay(next)!);
+    const subtasks = this.store.live("tasks").filter((t) => t.parentId === task.id && !t.repeatRule && (t.status !== "OPEN" || t.dueAt != null));
     if (subtasks.length) {
-      this.store.put("tasks", ...subtasks.map((t) => ({ ...t, status: "OPEN" as const, completedAt: null })));
+      this.store.put("tasks", ...subtasks.map((t) => ({
+        ...t, status: "OPEN" as const, completedAt: null, startAt: daysLater(t, t.startAt, days), dueAt: daysLater(t, t.dueAt, days),
+      })));
       undos.push(...subtasks.map((t) => this.undoOf("tasks", t)));
     }
     // Undo: the series goes back to this occurrence and the completed copy goes away.
@@ -571,24 +578,25 @@ export class Actions {
    */
   importIcs(items: IcsItem[], calendarId: string | null): number {
     for (const item of items) {
-      const existing = this.store.get("tasks", item.task.id);
       const read = item.task;
-      const task: Task = existing
-        ? {
-          ...existing, title: read.title, content: read.content, location: read.location, startAt: read.startAt, dueAt: read.dueAt, isAllDay: read.isAllDay,
-          timeZone: read.timeZone, repeatRule: read.repeatRule, exDates: read.exDates, deleted: 0,
-          ...(read.isEvent || (read.status === "OPEN") === (existing.status === "OPEN") ? {} : { status: read.status, completedAt: read.completedAt }),
-        }
-        : { ...read, calendarId: read.isEvent ? calendarId : null };
+      const existing = this.store.get("tasks", read.id);
       const specs = item.reminders.map((m) => ({ offsetMinutes: m, kind: "NOTIFY" as const }));
-      if (task.isEvent) {
-        this.saveEvent(task, specs, existing);
-      } else if (!existing) {
-        this.createTask(task);
-        for (const m of item.reminders) this.addReminder(task.id, m);
-      } else {
-        this.update(task);
+      if (!existing) {
+        const task: Task = { ...read, calendarId: read.isEvent ? calendarId : null };
+        if (task.isEvent) this.saveEvent(task, specs);
+        else {
+          this.createTask(task);
+          for (const m of item.reminders) this.addReminder(task.id, m);
+        }
+        continue;
       }
+      const had = this.reminders(existing.id).filter((r) => r.absoluteAt == null).map((r) => ({ offsetMinutes: r.offsetMinutes ?? 0, kind: r.kind }));
+      const minutes = (list: number[]) => [...new Set(list)].sort((a, b) => a - b).join();
+      const sameReminders = minutes(item.reminders) === minutes(had.map((r) => r.offsetMinutes));
+      const task = importedOver(existing, read);
+      if (task === existing && (sameReminders || !existing.isEvent)) continue;
+      if (existing.isEvent) this.saveEvent(task, sameReminders ? had : specs, existing);
+      else this.update(task);
     }
     return items.length;
   }

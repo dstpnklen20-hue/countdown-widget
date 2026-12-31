@@ -69,7 +69,7 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
         val listName = s.take(LIST)?.groupValues?.get(1)
         val priority = s.take(PRIORITY)?.let { priorityOf(it.groupValues[1]) }
 
-        val repeat = parseRepeat(s)
+        var repeat = parseRepeat(s)
 
         s.take(RELATIVE_NUM) { m -> m.groupValues[1].toInt() in 1..999 }?.let { m ->
             val (d, t) = relative(m.groupValues[1].toLong(), m.groupValues[2])
@@ -83,6 +83,7 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
         if (date == null) {
             s.take(DATE_RANGE) { dateRange(it) != null }?.let { m -> dateRange(m)!!.let { (a, b) -> date = a; endDate = b } }
         }
+        val span = endDate != null
 
         // A range comes before single times, which would take its first half.
         var endTime: LocalTime? = null
@@ -98,6 +99,20 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
         }
         val dateGiven = date != null
         if (time == null) time = parseTime(s)
+        endDate?.let { last ->
+            // "Каждый день с 5 по 15 января" are the limits of the repeat; "с 5 по 15 января в 9" is at 9 on each of these days.
+            val r = repeat
+            if (r == null && time != null) repeat = RepeatRule(Freq.DAILY, until = last)
+            else if (r != null && span) {
+                val first = date!!
+                r.byDay.takeIf { r.freq == Freq.WEEKLY && it.isNotEmpty() }?.minOf { first.with(TemporalAdjusters.nextOrSame(it.day)) }
+                    ?.takeIf { it <= last }?.let { date = it }
+                repeat = r.copy(until = last)
+            } else if (r != null && time != null && r.freq == Freq.WEEKLY && r.byDay.isEmpty()) {
+                repeat = r.copy(byDay = listOf(date!!, last).map { WeekdayNum(it.dayOfWeek) }.sortedBy { it.day })
+            }
+            if (repeat != null && (span || time != null)) endDate = null
+        }
         val duration = if (endTime == null && (time != null || !lengthNeedsTime)) parseDuration(s) else null
 
         val repeatStart = repeat?.let { firstOccurrence(it, time) }
@@ -126,7 +141,7 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
             dateGiven = dateGiven,
             endTime = endTime,
             durationMinutes = duration,
-            endDate = endDate.takeIf { time == null },
+            endDate = endDate,
         )
     }
 
@@ -378,14 +393,16 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
         private const val BEFORE_DATE = "(?:(?:к|ко|до|на|by|until|on)\\s+)?"
         private val DAY_MONTH = rx("$L$BEFORE_DATE(\\d{1,2})\\s+($MONTH_ALT)\\.?(?:\\s+(\\d{4}))?$R")
         private val MONTH_DAY = rx("$L($MONTH_ALT)\\.?\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?$R")
+        /** "на 1.5 часа", "до 2.5 кг": an amount even after "на". */
+        private const val UNIT = "(?:час(?:а|ов)?|ч|мин(?:ут[аы]?)?|кг|г|гр|грамм(?:а|ов)?|л|литр(?:а|ов)?|км|м|метр(?:а|ов)?|руб(?:лей|ля)?|тыс(?:яч[аи]?)?|hours?|hrs?|h|kg|km|m|l)(?!\\p{L})"
         /** "1.5 литра" is an amount: a one-digit month before a word is a date only after "к", "на"... or with a year. */
-        private val NUMERIC_DATE = rx("$L(?:(?:к|ко|до|на|by|until|on)\\s+(\\d{1,2})[./](\\d{1,2})|(\\d{1,2})[./](\\d{2}|\\d(?!\\s+\\p{L})))(?:[./](\\d{4}|\\d{2}))?(?![\\p{L}\\p{N}]|[.:/]\\d)")
+        private val NUMERIC_DATE = rx("$L(?:(?:к|ко|до|на|by|until|on)\\s+(\\d{1,2})[./](\\d{2}|\\d(?!\\s+$UNIT))|(\\d{1,2})[./](\\d{2}|\\d(?!\\s+\\p{L})))(?:[./](\\d{4}|\\d{2}))?(?![\\p{L}\\p{N}]|[.:/]\\d)")
 
         private val NOON = rx("$L(в полдень|at noon|noon)$R")
-        /** "в 2 подъезде", "к 5 кабинету", "в 2 раза": the number of a place or of times, not an hour. */
-        private const val NOT_PLACE = "(?!\\s+(?:раза|(?:подъезд|квартир|школ|класс|кабинет|магазин|корпус|дом|этаж|палат|больниц|поликлиник|аудитори|комнат|офис|экземпляр|окн|зал|отделени|вагон|ряд|групп|строк|пункт|част)(?:е|и|у|ю|ах|ях|ам|ям))(?![\\p{L}\\p{N}]))"
+        /** "в 2 подъезде", "к 5 кабинету", "в 2 раза": the number of a place or of times, not an hour ("в 10 комнату убрать" is one). */
+        private const val NOT_PLACE = "(?!\\s+(?:раза|(?:подъезд|класс|кабинет|магазин|корпус|дом|этаж|офис|экземпляр|окн|зал|отделени|вагон|ряд|пункт)(?:е|и|у|ю|ах|ях|ам|ям)|(?:квартир|школ|палат|больниц|поликлиник|аудитори|комнат|групп|строк|част)(?:е|и|ах|ях|ам|ям))(?![\\p{L}\\p{N}]))"
         // "в 2 часа дня": the word "часа" belongs to the time.
-        private val TIME_WITH_PREP = rx("$L(?:в|к|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2}))?$NOT_PLACE(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?$R")
+        private val TIME_WITH_PREP = rx("$L(?:в|к|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2})|(?![:.]\\d)$NOT_PLACE)(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?$R")
         private const val SUFFIX = "(утра|дня|вечера|ночи|am|pm)"
         /** Six groups: start hour, minutes, suffix; end hour, minutes, suffix. */
         private val TIME_RANGE = rx("$L(?:с|from)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*$SUFFIX?\\s*(?:до|to|-|–|—)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*$SUFFIX?$R")

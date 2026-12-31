@@ -31,19 +31,43 @@ object Ics {
     suspend fun import(repo: TaskRepository, text: String, calendarId: String?): Int {
         val items = parse(text)
         for (item in items) {
-            val task = item.task.copy(calendarId = if (item.task.isEvent) calendarId else null)
-            val existing = repo.get(task.id)
+            val existing = repo.get(item.task.id)
             val specs = item.reminders.map { ReminderSpec(it) }
-            if (task.isEvent) {
-                repo.saveEvent(if (existing != null) task.copy(createdAt = existing.createdAt, updatedAt = existing.updatedAt) else task, specs, existing)
-            } else if (existing == null) {
-                repo.create(task)
-                for (m in item.reminders) repo.addReminder(task.id, m)
-            } else {
-                repo.update(task.copy(createdAt = existing.createdAt, sortOrder = existing.sortOrder))
+            if (existing == null) {
+                if (item.task.isEvent) repo.saveEvent(item.task.copy(calendarId = calendarId), specs)
+                else {
+                    repo.create(item.task)
+                    for (m in item.reminders) repo.addReminder(item.task.id, m)
+                }
+                continue
             }
+            val had = repo.remindersOf(existing.id)
+            val sameReminders = item.reminders.toSet() == had.mapNotNull { it.offsetMinutes }.toSet()
+            val task = importedOver(existing, item.task)
+            if (task == existing && (sameReminders || !existing.isEvent)) continue
+            if (existing.isEvent) repo.saveEvent(task, if (sameReminders) had else specs, existing) else repo.update(task)
         }
         return items.size
+    }
+
+    /**
+     * [existing] with what the file changed in it. A file can't say everything (its list, colour,
+     * priority...) and says some things roughly (an event with no length is written as half an hour), so
+     * what reads the same as [existing] itself would after a trip through a file stays as it is.
+     */
+    fun importedOver(existing: Task, read: Task, zone: ZoneId = ZoneId.systemDefault()): Task {
+        val own = if (existing.dueAt == null) null else parse(write(listOf(IcsItem(existing, emptyList())), zone), zone).firstOrNull()?.task
+        var out = existing
+        if (own?.title != read.title) out = out.copy(title = read.title)
+        if (own?.content != read.content) out = out.copy(content = read.content)
+        if (own?.location != read.location) out = out.copy(location = read.location)
+        if (own == null || own.startAt != read.startAt || own.dueAt != read.dueAt || own.isAllDay != read.isAllDay) {
+            out = out.copy(startAt = read.startAt, dueAt = read.dueAt, isAllDay = read.isAllDay, timeZone = read.timeZone, startZone = null, endZone = null)
+        }
+        if (own?.repeatRule != read.repeatRule) out = out.copy(repeatRule = read.repeatRule)
+        if (own?.exDates != read.exDates) out = out.copy(exDates = read.exDates)
+        if (!existing.isEvent && !read.isEvent && read.isDone != existing.isDone) out = out.copy(status = read.status, completedAt = read.completedAt)
+        return if (existing.deleted) out.copy(deleted = false) else out
     }
 
     suspend fun export(repo: TaskRepository, tasks: List<Task>): String =

@@ -107,7 +107,8 @@ class RowStore(private val db: AppDatabase) {
                 val local = sql.query("SELECT updatedAt FROM `${table.table}` WHERE $where", keyArgs).use { c ->
                     if (c.moveToFirst()) c.getLong(0) else null
                 }
-                val before = if (local != null && local != updatedAt) base?.get(table, table.idOf(row)) else null
+                val foreign = local != null && local != updatedAt && base?.isOwn(table, row) == false
+                val before = if (foreign) base?.get(table, table.idOf(row)) else null
                 val seen = before?.optLong("updatedAt") ?: Long.MAX_VALUE
                 if (before != null && local!! > seen && updatedAt > seen) {
                     val mine = sql.query("SELECT * FROM `${table.table}` WHERE $where", keyArgs).use { c -> c.moveToFirst(); c.toJson() }

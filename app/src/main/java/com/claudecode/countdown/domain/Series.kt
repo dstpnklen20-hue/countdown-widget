@@ -109,6 +109,17 @@ internal fun movedRule(rrule: String?, days: Long, movedTo: LocalDate): String? 
     ).toRRule()
 }
 
+/**
+ * A rule read from a text names the days a thing starts on ("каждый понедельник с 23 до 1"), and the
+ * series is counted by the days it ends on: past midnight the rule moves along.
+ */
+fun Task.ruleFromStart(): Task {
+    if (repeatRule == null || isAllDay) return this
+    val from = localDateOf(startAt ?: return this)
+    val to = localDateOf(dueAt ?: return this)
+    return if (from == to) this else copy(repeatRule = movedRule(repeatRule, ChronoUnit.DAYS.between(from, to), to))
+}
+
 /** What one change of a series does: rows to store as they are now, and rows that go to the trash. */
 data class SeriesChange(val save: List<Task>, val delete: List<String> = emptyList())
 

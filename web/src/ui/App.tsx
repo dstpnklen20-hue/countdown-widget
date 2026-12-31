@@ -179,7 +179,13 @@ function Shell({ onLogout }: { onLogout: () => Promise<void> }) {
   /** The repeat that was clicked in the calendar, for a task that has several. */
   const [occurrence, setOccurrence] = useState<LocalDate | undefined>();
   useTimerWatch();
-  const [event, setEvent] = useState<EventDraft | null>(null);
+  const [event, setEventDraft] = useState<EventDraft | null>(null);
+  /** Another event is another card: without its own key it would keep the fields of the one before. */
+  const [eventNo, setEventNo] = useState(0);
+  const setEvent = (d: EventDraft | null) => {
+    setEventDraft(d);
+    if (d) setEventNo((n) => n + 1);
+  };
   const [preview, setPreview] = useState<Task | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   /** The calendar takes the whole width: the rail slides away until its ☰ button calls it back. */
@@ -311,7 +317,7 @@ function Shell({ onLogout }: { onLogout: () => Promise<void> }) {
           <TaskDetail key={selectedTask.id} task={selectedTask} onClose={() => setSelected(null)} onOpen={(t) => open(t)} onFocus={startFocus} />
         </SidePanel>
       ))}
-      {event && <EventEditor draft={event} onPreview={setPreview} onClose={() => setEvent(null)} onTask={(id, at) => { setEvent(null); if (section !== "calendar") move("tasks"); if (at) setAnchor(at); setOccurrence(undefined); setSelected(id); }} />}
+      {event && <EventEditor key={eventNo} draft={event} onPreview={setPreview} onClose={() => setEvent(null)} onTask={(id, at) => { setEvent(null); if (section !== "calendar") move("tasks"); if (at) setAnchor(at); setOccurrence(undefined); setSelected(id); }} />}
     </div>
   );
 }

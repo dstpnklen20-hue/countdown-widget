@@ -183,6 +183,42 @@ class QuickAddParserTest {
     }
 
     @Test
+    fun aTimeBeforeAPlaceKeepsItsMinutes() {
+        val flat = p("завтра в 12:30 квартиру показать")
+        assertEquals("квартиру показать", flat.title)
+        assertEquals(LocalTime.of(12, 30), flat.time)
+        assertEquals(LocalTime.of(10, 0), p("завтра в 10 комнату убрать").time)
+        assertNull(p("собрание в 5 школе").time)
+    }
+
+    @Test
+    fun anAmountAfterNaIsALength() {
+        val gym = p("Тренировка в 23 на 1.5 часа")
+        assertEquals("Тренировка", gym.title)
+        assertEquals(90, gym.durationMinutes)
+        assertEquals(LocalDate.of(2026, 9, 28), gym.date)
+        assertEquals(LocalDate.of(2027, 1, 15), p("на 15.01 маму записать").date)
+        assertEquals(LocalDate.of(2027, 5, 1), p("на 1.5 маму записать").date)
+    }
+
+    @Test
+    fun aSpanWithARepeatOrATimeLimitsTheRepeat() {
+        val pills = p("пить таблетки каждый день с 5 по 15 января")
+        assertEquals("пить таблетки", pills.title)
+        assertEquals(LocalDate.of(2027, 1, 5), pills.date)
+        assertNull(pills.endDate)
+        assertEquals("FREQ=DAILY;UNTIL=20270115", pills.repeat?.toRRule())
+        val course = p("с 5 по 15 января в 9 утра процедуры")
+        assertEquals("FREQ=DAILY;UNTIL=20270115", course.repeat?.toRRule())
+        assertEquals(LocalTime.of(9, 0), course.time)
+        // The 9th is a Saturday: "on weekdays" begins on Monday.
+        assertEquals(LocalDate.of(2027, 1, 11), p("по будням с 9 по 15 января смена").date)
+        val training = p("в субботу и воскресенье в 10 тренировка")
+        assertEquals("FREQ=DAILY;UNTIL=20261004", training.repeat?.toRRule())
+        assertEquals("FREQ=WEEKLY;BYDAY=SA,SU", p("каждую неделю в субботу и воскресенье в 10 бассейн").repeat?.toRRule())
+    }
+
+    @Test
     fun aWordBeforeADateGoesWithIt() {
         val gift = p("Подарок к 8 марта")
         assertEquals("Подарок", gift.title)

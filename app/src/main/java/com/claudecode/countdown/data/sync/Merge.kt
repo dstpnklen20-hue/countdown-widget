@@ -17,28 +17,53 @@ interface SyncBase {
     fun fill(table: SyncTable, rows: List<JSONObject>)
     fun remove(table: SyncTable, ids: Collection<String>)
     fun clear()
+
+    /**
+     * Notes versions about to be sent. The server may store one whose answer never comes (the network
+     * drops, the process dies): when it comes back with a pull it is this device's own, not an edit of
+     * another one. Forgotten once [put] has a version as new.
+     */
+    fun sending(table: SyncTable, rows: List<JSONObject>)
+
+    /** Whether [row], pulled from the server, is a version this device sent. */
+    fun isOwn(table: SyncTable, row: JSONObject): Boolean
 }
 
 /** For tests, and a stand-in where nothing has to outlive the process. */
 class MemoryBase : SyncBase {
     private val rows = HashMap<Pair<SyncTable, String>, String>()
+    private val sent = HashMap<Pair<SyncTable, String>, List<String>>()
     override fun get(table: SyncTable, id: String) = rows[table to id]?.let(::JSONObject)
-    override fun put(table: SyncTable, rows: List<JSONObject>) { for (r in rows) this.rows[table to table.idOf(r)] = r.toString() }
+    override fun put(table: SyncTable, rows: List<JSONObject>) {
+        for (r in rows) {
+            val key = table to table.idOf(r)
+            this.rows[key] = r.toString()
+            sent[key]?.filter { JSONObject(it).optLong("updatedAt") > r.optLong("updatedAt") }?.let { sent[key] = it }
+        }
+    }
     override fun fill(table: SyncTable, rows: List<JSONObject>) { for (r in rows) this.rows.getOrPut(table to table.idOf(r)) { r.toString() } }
-    override fun remove(table: SyncTable, ids: Collection<String>) { for (id in ids) rows.remove(table to id) }
-    override fun clear() = rows.clear()
+    override fun remove(table: SyncTable, ids: Collection<String>) { for (id in ids) { rows.remove(table to id); sent.remove(table to id) } }
+    override fun clear() { rows.clear(); sent.clear() }
+    override fun sending(table: SyncTable, rows: List<JSONObject>) { for (r in rows) sent.merge(table to table.idOf(r), listOf(r.toString())) { a, b -> a + b } }
+    override fun isOwn(table: SyncTable, row: JSONObject) = sent[table to table.idOf(row)].orEmpty().map(::JSONObject).any { it.sameVersion(row) }
 }
 
 /**
  * [SyncBase] in a small database of its own: it is a cache the sync can do without (then the newer
  * row wins as a whole), so it stays out of the app's schema and its migrations.
  */
-class StoredBase(context: Context) : SQLiteOpenHelper(context, "sync_base.db", null, 1), SyncBase {
+class StoredBase(context: Context) : SQLiteOpenHelper(context, "sync_base.db", null, 2), SyncBase {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE base (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (kind, id))")
+        createSent(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) createSent(db)
+    }
+
+    private fun createSent(db: SQLiteDatabase) =
+        db.execSQL("CREATE TABLE sent (kind TEXT NOT NULL, id TEXT NOT NULL, updatedAt INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (kind, id, updatedAt))")
 
     override fun get(table: SyncTable, id: String): JSONObject? =
         readableDatabase.rawQuery("SELECT data FROM base WHERE kind = ? AND id = ?", arrayOf(table.table, id)).use { c ->
@@ -54,18 +79,38 @@ class StoredBase(context: Context) : SQLiteOpenHelper(context, "sync_base.db", n
             for (r in rows) {
                 val v = ContentValues().apply { put("kind", table.table); put("id", table.idOf(r)); put("data", r.toString()) }
                 db.insertWithOnConflict("base", null, v, conflict)
+                if (conflict == SQLiteDatabase.CONFLICT_REPLACE) {
+                    db.delete("sent", "kind = ? AND id = ? AND updatedAt <= ?", arrayOf(table.table, table.idOf(r), r.optLong("updatedAt").toString()))
+                }
             }
         }
     }
 
     override fun remove(table: SyncTable, ids: Collection<String>) {
         if (ids.isEmpty()) return
-        inTransaction { db -> for (id in ids) db.delete("base", "kind = ? AND id = ?", arrayOf(table.table, id)) }
+        inTransaction { db ->
+            for (id in ids) for (t in listOf("base", "sent")) db.delete(t, "kind = ? AND id = ?", arrayOf(table.table, id))
+        }
     }
 
     override fun clear() {
-        writableDatabase.delete("base", null, null)
+        inTransaction { db -> for (t in listOf("base", "sent")) db.delete(t, null, null) }
     }
+
+    override fun sending(table: SyncTable, rows: List<JSONObject>) {
+        if (rows.isEmpty()) return
+        inTransaction { db ->
+            for (r in rows) {
+                val v = ContentValues().apply { put("kind", table.table); put("id", table.idOf(r)); put("updatedAt", r.optLong("updatedAt")); put("data", r.toString()) }
+                db.insertWithOnConflict("sent", null, v, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+        }
+    }
+
+    override fun isOwn(table: SyncTable, row: JSONObject): Boolean =
+        readableDatabase.rawQuery(
+            "SELECT data FROM sent WHERE kind = ? AND id = ? AND updatedAt = ?", arrayOf(table.table, table.idOf(row), row.optLong("updatedAt").toString()),
+        ).use { c -> c.moveToFirst() && JSONObject(c.getString(0)).sameVersion(row) }
 
     private fun inTransaction(block: (SQLiteDatabase) -> Unit) {
         val db = writableDatabase
@@ -131,3 +176,5 @@ fun mergeRows(table: SyncTable, base: JSONObject, local: JSONObject, remote: JSO
 /** Whether the rows say the same thing, their stamps aside. */
 fun sameRow(a: JSONObject, b: JSONObject): Boolean =
     (a.keys().asSequence() + b.keys().asSequence()).all { it == "updatedAt" || !differs(a, b, it) }
+
+private fun JSONObject.sameVersion(other: JSONObject) = optLong("updatedAt") == other.optLong("updatedAt") && sameRow(this, other)

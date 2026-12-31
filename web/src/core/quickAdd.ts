@@ -1,6 +1,6 @@
 import {
   type DayOfWeek, type LocalDate, type LocalTime, MONDAY, SATURDAY, SUNDAY,
-  date, isValidDate, next, nextOrSame, parts, plusDays, plusMonths, plusWeeks, plusYears,
+  date, dayOfWeek, isValidDate, next, nextOrSame, parts, plusDays, plusMonths, plusWeeks, plusYears,
 } from "./date";
 import { type Freq, type RepeatRule, WEEKDAYS, nextAfter, rule } from "./repeatRule";
 
@@ -99,14 +99,16 @@ const WEEKDAY_PAIR = rx(`${L}(?:в|во|on)\\s+(${DAY_ALT})\\s*(?:и|and|-|–|�
 const BEFORE_DATE = "(?:(?:к|ко|до|на|by|until|on)\\s+)?";
 const DAY_MONTH = rx(`${L}${BEFORE_DATE}(\\d{1,2})\\s+(${MONTH_ALT})\\.?(?:\\s+(\\d{4}))?${R}`);
 const MONTH_DAY = rx(`${L}(${MONTH_ALT})\\.?\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?${R}`);
+/** "на 1.5 часа", "до 2.5 кг": an amount even after "на". */
+const UNIT = "(?:час(?:а|ов)?|ч|мин(?:ут[аы]?)?|кг|г|гр|грамм(?:а|ов)?|л|литр(?:а|ов)?|км|м|метр(?:а|ов)?|руб(?:лей|ля)?|тыс(?:яч[аи]?)?|hours?|hrs?|h|kg|km|m|l)(?!\\p{L})";
 /** "1.5 литра" is an amount: a one-digit month before a word is a date only after "к", "на"... or with a year. */
-const NUMERIC_DATE = rx(`${L}(?:(?:к|ко|до|на|by|until|on)\\s+(\\d{1,2})[./](\\d{1,2})|(\\d{1,2})[./](\\d{2}|\\d(?!\\s+\\p{L})))(?:[./](\\d{4}|\\d{2}))?(?![\\p{L}\\p{N}]|[.:/]\\d)`);
+const NUMERIC_DATE = rx(`${L}(?:(?:к|ко|до|на|by|until|on)\\s+(\\d{1,2})[./](\\d{2}|\\d(?!\\s+${UNIT}))|(\\d{1,2})[./](\\d{2}|\\d(?!\\s+\\p{L})))(?:[./](\\d{4}|\\d{2}))?(?![\\p{L}\\p{N}]|[.:/]\\d)`);
 
 const NOON = rx(`${L}(в полдень|at noon|noon)${R}`);
 // "в 2 часа дня": the word "часа" belongs to the time.
-/** "в 2 подъезде", "к 5 кабинету", "в 2 раза": the number of a place or of times, not an hour. */
-const NOT_PLACE = "(?!\\s+(?:раза|(?:подъезд|квартир|школ|класс|кабинет|магазин|корпус|дом|этаж|палат|больниц|поликлиник|аудитори|комнат|офис|экземпляр|окн|зал|отделени|вагон|ряд|групп|строк|пункт|част)(?:е|и|у|ю|ах|ях|ам|ям))(?![\\p{L}\\p{N}]))";
-const TIME_WITH_PREP = rx(`${L}(?:в|к|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2}))?${NOT_PLACE}(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?${R}`);
+/** "в 2 подъезде", "к 5 кабинету", "в 2 раза": the number of a place or of times, not an hour ("в 10 комнату убрать" is one). */
+const NOT_PLACE = "(?!\\s+(?:раза|(?:подъезд|класс|кабинет|магазин|корпус|дом|этаж|офис|экземпляр|окн|зал|отделени|вагон|ряд|пункт)(?:е|и|у|ю|ах|ях|ам|ям)|(?:квартир|школ|палат|больниц|поликлиник|аудитори|комнат|групп|строк|част)(?:е|и|ах|ях|ам|ям))(?![\\p{L}\\p{N}]))";
+const TIME_WITH_PREP = rx(`${L}(?:в|к|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2})|(?![:.]\\d)${NOT_PLACE})(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?${R}`);
 const SUFFIX = "(утра|дня|вечера|ночи|am|pm)";
 /** Six groups: start hour, minutes, suffix; end hour, minutes, suffix. */
 const TIME_RANGE = rx(`${L}(?:с|from)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*${SUFFIX}?\\s*(?:до|to|-|–|—)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*${SUFFIX}?${R}`);
@@ -218,7 +220,7 @@ export class QuickAddParser {
     const p = s.take(PRIORITY);
     const priority = p ? priorityOf(p[1]) : null;
 
-    const repeat = this.parseRepeat(s);
+    let repeat = this.parseRepeat(s);
 
     const rel = s.take(RELATIVE_NUM, (g) => { const n = Number(g[1]); return n >= 1 && n <= 999; });
     if (rel) [day, time] = this.relative(Number(rel[1]), rel[2]);
@@ -232,6 +234,7 @@ export class QuickAddParser {
       const m = s.take(DATE_RANGE, (g) => this.dateRange(g) != null);
       if (m) [day, endDate] = this.dateRange(m)!;
     }
+    const span = endDate != null;
 
     // A range comes before single times, which would take its first half.
     let endTime: LocalTime | null = null;
@@ -247,6 +250,19 @@ export class QuickAddParser {
     }
     const dateGiven = day != null;
     if (time == null) time = this.parseTime(s);
+    if (day != null && endDate != null) {
+      // "Каждый день с 5 по 15 января" are the limits of the repeat; "с 5 по 15 января в 9" is at 9 on each of these days.
+      const first = day, last = endDate;
+      if (!repeat && time != null) repeat = rule("DAILY", { until: last });
+      else if (repeat && span) {
+        const days = repeat.freq === "WEEKLY" ? repeat.byDay.map((w) => nextOrSame(first, w.day)).sort() : [];
+        if (days.length && days[0] <= last) day = days[0];
+        repeat = { ...repeat, until: last };
+      } else if (repeat && time != null && repeat.freq === "WEEKLY" && !repeat.byDay.length) {
+        repeat = { ...repeat, byDay: [first, last].map((d) => ({ day: dayOfWeek(d), ordinal: 0 })).sort((a, b) => a.day - b.day) };
+      }
+      if (repeat && (span || time != null)) endDate = null;
+    }
     const duration = endTime == null && (time != null || !lengthNeedsTime) ? this.parseDuration(s) : null;
 
     const repeatStart = repeat ? this.firstOccurrence(repeat, time) : null;
@@ -261,7 +277,7 @@ export class QuickAddParser {
     return {
       title, date: finalDate, time, priority, tags, listName, repeat,
       recognized: s.recognized, dateGiven, endTime, durationMinutes: duration,
-      endDate: time == null ? endDate : null,
+      endDate,
     };
   }
 

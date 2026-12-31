@@ -101,8 +101,8 @@ interface TaskDao {
     @Query("UPDATE tasks SET deleted = 1, createdAt = 0, updatedAt = max(:at, updatedAt + 1) WHERE id = :id OR parentId = :id")
     suspend fun takeBack(id: String, at: Long = now())
 
-    @Query("UPDATE tasks SET status = 'OPEN', completedAt = NULL, updatedAt = max(:at, updatedAt + 1) WHERE parentId = :parentId AND deleted = 0 AND status != 'OPEN'")
-    suspend fun reopenSubtasks(parentId: String, at: Long = now())
+    @Query("SELECT * FROM tasks WHERE deleted = 0 AND parentId = :parentId")
+    suspend fun subtasksOf(parentId: String): List<Task>
 
     /** Deleted tasks, newest first; subtasks only while their parent is alive (otherwise they return with it). */
     @Query(

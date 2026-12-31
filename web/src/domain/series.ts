@@ -2,7 +2,7 @@ import { DateTime } from "luxon";
 import { type DayOfWeek, type LocalDate, dayOfWeek, daysBetween, lengthOfMonth, parts, plusDays } from "../core/date";
 import { advanced, nextAfter, parseRule, toRRule } from "../core/repeatRule";
 import { type Task, newId } from "../data/model";
-import { dueDay, seriesOffset, zone } from "./dates";
+import { dueDay, localDateOf, seriesOffset, zone } from "./dates";
 import { nextOccurrence, skippedDays, toExDates } from "./tasks";
 import { DEFAULT_BLOCK_MINUTES, MIN_BLOCK_MINUTES } from "./calendar";
 
@@ -101,6 +101,16 @@ export function movedRule(rrule: string | null, days: number, movedTo: LocalDate
     byMonthDay: r.byMonthDay != null && r.byMonthDay > 0 ? parts(movedTo)[2] : r.byMonthDay,
     until: r.until != null ? plusDays(r.until, days) : null,
   });
+}
+
+/**
+ * A rule read from a text names the days a thing starts on ("каждый понедельник с 23 до 1"), and the
+ * series is counted by the days it ends on: past midnight the rule moves along.
+ */
+export function ruleFromStart<T extends Partial<Task>>(t: T): T {
+  if (!t.repeatRule || t.startAt == null || t.dueAt == null || t.isAllDay) return t;
+  const from = localDateOf(t.startAt), to = localDateOf(t.dueAt);
+  return from === to ? t : { ...t, repeatRule: movedRule(t.repeatRule, daysBetween(from, to), to) };
 }
 
 /** What one change of a series does: rows to store as they are now, and ids that go to the trash. */

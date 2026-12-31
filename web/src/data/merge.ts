@@ -1,4 +1,4 @@
-import { type Kind, stampAfter } from "./model";
+import type { Kind } from "./model";
 
 type Row = Record<string, unknown>;
 
@@ -38,7 +38,8 @@ export function mergeRows(kind: Kind, base: Row, local: Row, remote: Row, goal =
     if (theirs && !localNewer) continue;
     for (const c of together) if (c in local) out[c] = local[c];
   }
-  out.updatedAt = stampAfter(Math.max(Number(local.updatedAt), Number(remote.updatedAt)));
+  // Counted from the two, not from the clock: two tabs merging the same edits make the same version.
+  out.updatedAt = Math.max(Number(local.updatedAt), Number(remote.updatedAt)) + 1;
   return out;
 }
 

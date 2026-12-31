@@ -68,24 +68,29 @@ class SyncEngine(
      * Returns how many records changed on this device. Copies of one thing made on two devices
      * are merged after the pull (see [Deduplicator]); [dedupeAll] merges every such group, not
      * only those with a newly arrived row. [reconcile] also compares every row with the server's
-     * version and sends what the server lacks (see [pushMissing]).
+     * version and sends what the server lacks (see [pushMissing]). [onArrived] is called once the rows
+     * of other devices are stored here, even if sending ours fails afterwards.
      */
-    suspend fun run(dedupeAll: Boolean = false, reconcile: Boolean = false): Int {
+    suspend fun run(dedupeAll: Boolean = false, reconcile: Boolean = false, onArrived: suspend () -> Unit = {}): Int {
         // Rows removed for good here must not come back with the pull.
         pushDeletes()
-        val pulled = pull()
-        if (pulled.superseded.isNotEmpty()) {
-            marks.pendingDeletes = marks.pendingDeletes + pulled.superseded.map { "${it.table.table}|${it.id}" }
-            pushDeletes()
+        var changed = 0
+        try {
+            val pulled = pull { changed += it }
+            if (pulled.superseded.isNotEmpty()) {
+                marks.pendingDeletes = marks.pendingDeletes + pulled.superseded.map { "${it.table.table}|${it.id}" }
+            }
+            changed += store.dedupe(if (dedupeAll) null else pulled.arrived, clock)
+        } finally {
+            if (changed > 0) onArrived()
         }
-        val merged = store.dedupe(if (dedupeAll) null else pulled.arrived, clock)
+        pushDeletes()
         push()
         if (reconcile) pushMissing()
-        return pulled.changed + merged
+        return changed
     }
 
     fun forget(table: SyncTable, ids: Collection<String>) {
-        base.remove(table, ids)
         if (ids.isNotEmpty()) marks.pendingDeletes = marks.pendingDeletes + ids.map { "${table.table}|$it" }
     }
 
@@ -107,6 +112,7 @@ class SyncEngine(
     }
 
     private suspend fun send(table: SyncTable, records: List<RemoteRecord>) {
+        base.sending(table, records.map { it.data })
         api.upsert(records)
         base.put(table, records.map { it.data })
     }
@@ -139,17 +145,20 @@ class SyncEngine(
         val pending = marks.pendingDeletes
         if (pending.isEmpty()) return
         for ((kind, keys) in pending.groupBy { it.substringBefore('|') }) {
-            for (chunk in keys.map { it.substringAfter('|') }.chunked(100)) api.delete(kind, chunk)
+            for (chunk in keys.map { it.substringAfter('|') }.chunked(100)) {
+                api.delete(kind, chunk)
+                SyncTable.byTable(kind)?.let { base.remove(it, chunk) }
+            }
         }
         marks.pendingDeletes = marks.pendingDeletes - pending
     }
 
-    private class Pulled(val changed: Int, val superseded: List<Superseded>, val arrived: Map<SyncTable, Set<String>>)
+    private class Pulled(val superseded: List<Superseded>, val arrived: Map<SyncTable, Set<String>>)
 
-    private suspend fun pull(): Pulled {
+    /** [onStored] gets how many rows each part of the pull changed here. */
+    private suspend fun pull(onStored: (Int) -> Unit): Pulled {
         var since = marks.pulledUpTo?.minus(OVERLAP)
         var newest = marks.pulledUpTo
-        var changed = 0
         val superseded = mutableListOf<Superseded>()
         val arrived = HashMap<SyncTable, MutableSet<String>>()
         while (true) {
@@ -159,7 +168,7 @@ class SyncEngine(
             for (table in SyncTable.entries) {
                 val rows = byTable[table] ?: continue
                 val result = store.merge(table, rows.map { it.data }, base, clock)
-                changed += result.changed
+                onStored(result.changed)
                 superseded += result.superseded
                 arrived.getOrPut(table) { HashSet() } += result.arrived
             }
@@ -170,6 +179,6 @@ class SyncEngine(
             if (page.size < PAGE) break
         }
         marks.pulledUpTo = newest
-        return Pulled(changed, superseded, arrived)
+        return Pulled(superseded, arrived)
     }
 }

@@ -24,13 +24,16 @@ import com.claudecode.countdown.domain.dueDay
 import com.claudecode.countdown.domain.editSeries
 import java.time.Duration
 import java.time.LocalDate
+import java.time.temporal.ChronoUnit
 import java.util.UUID
 import com.claudecode.countdown.domain.Due
 import com.claudecode.countdown.domain.TaskFilter
 import com.claudecode.countdown.domain.allDayDue
 import com.claudecode.countdown.domain.groupTasks
 import com.claudecode.countdown.domain.matches
+import com.claudecode.countdown.domain.daysLater
 import com.claudecode.countdown.domain.nextOccurrence
+import com.claudecode.countdown.domain.ruleFromStart
 import com.claudecode.countdown.domain.parseQuickAdd
 import com.claudecode.countdown.domain.timedDue
 import com.claudecode.countdown.domain.today
@@ -114,12 +117,14 @@ class TaskRepository(
         }
         // "с 15 до 17" or "2 часа": the task lasts from its start to its end. A date picked with the button wins.
         val time = parsed.time
+        // A countdown runs to the start of what it counts to, once.
+        val countdown = filter == TaskFilter.Countdowns
         val length = when {
-            pickedDue != null || time == null -> null
+            pickedDue != null || time == null || countdown -> null
             parsed.endTime != null -> Math.floorMod(Duration.between(time, parsed.endTime).toMinutes(), 1440L).takeIf { it > 0 }
             else -> parsed.durationMinutes?.toLong()?.takeIf { it < 1440 }
         }
-        val lastDay = parsed.endDate.takeIf { pickedDue == null }
+        val lastDay = parsed.endDate.takeIf { pickedDue == null && !countdown }
         val filterTag = (filter as? TaskFilter.TagFilter)?.let { tags.get(it.tagId)?.name }
         val created = create(
             Task(
@@ -131,9 +136,9 @@ class TaskRepository(
                 dueAt = if (lastDay != null) allDayDue(lastDay).at else due?.at?.plus((length ?: 0) * 60_000L),
                 isAllDay = due?.isAllDay ?: false,
                 timeZone = due?.timeZone,
-                repeatRule = parsed.repeat?.toRRule(),
-                displayMode = if (filter == TaskFilter.Countdowns) DisplayMode.COUNTDOWN else DisplayMode.NORMAL,
-            ),
+                repeatRule = parsed.repeat?.takeIf { !countdown || it.until == null }?.toRRule(),
+                displayMode = if (countdown) DisplayMode.COUNTDOWN else DisplayMode.NORMAL,
+            ).ruleFromStart(),
             (parsed.tags + listOfNotNull(filterTag)).distinct(),
         )
         if (due != null && !due.isAllDay) addReminder(created.id, 0)
@@ -199,7 +204,18 @@ class TaskRepository(
             }
             tasks.upsert(next.copy(updatedAt = maxOf(at, task.updatedAt + 1)))
             checklist.uncheckAll(task.id, at)
-            tasks.reopenSubtasks(task.id, at)
+            // Dated subtasks move with the series: "Окна" of this Saturday's cleaning are next Saturday's now.
+            val days = ChronoUnit.DAYS.between(task.dueDay(), next.dueDay())
+            for (t in tasks.subtasksOf(task.id)) {
+                if (t.repeatRule != null || (!t.isDone && t.dueAt == null)) continue
+                tasks.upsert(
+                    t.copy(
+                        status = TaskStatus.OPEN, completedAt = null,
+                        startAt = t.startAt?.let { t.daysLater(it, days) }, dueAt = t.dueAt?.let { t.daysLater(it, days) },
+                        updatedAt = maxOf(at, t.updatedAt + 1),
+                    )
+                )
+            }
         }
         onChanged()
     }

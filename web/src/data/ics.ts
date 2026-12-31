@@ -159,6 +159,31 @@ function toItem(props: Prop[], alarms: number[], event: boolean, zone: string): 
   return { task: { ...task, content, location, repeatRule, exDates: ex || null }, reminders: alarms };
 }
 
+/**
+ * [existing] with what the file changed in it. A file can't say everything (its list, colour,
+ * priority...) and says some things roughly (an event with no length is written as half an hour), so
+ * what reads the same as [existing] itself would after a trip through a file stays as it is.
+ * The very same object comes back when the file changes nothing.
+ */
+export function importedOver(existing: Task, read: Task, zone: string = deviceZone()): Task {
+  const own = existing.dueAt == null ? undefined : parseIcs(writeIcs([{ task: existing, reminders: [] }], zone), zone)[0]?.task;
+  const differs = (names: (keyof Task)[]) => !own || names.some((n) => (own[n] ?? null) !== (read[n] ?? null));
+  const changes: Partial<Task> = {};
+  if (differs(["title"])) changes.title = read.title;
+  if (differs(["content"])) changes.content = read.content;
+  if (differs(["location"])) changes.location = read.location;
+  if (differs(["startAt", "dueAt", "isAllDay"])) {
+    Object.assign(changes, { startAt: read.startAt, dueAt: read.dueAt, isAllDay: read.isAllDay, timeZone: read.timeZone, startZone: null, endZone: null });
+  }
+  if (differs(["repeatRule"])) changes.repeatRule = read.repeatRule;
+  if (differs(["exDates"])) changes.exDates = read.exDates;
+  if (!existing.isEvent && !read.isEvent && (read.status === "OPEN") !== (existing.status === "OPEN")) {
+    Object.assign(changes, { status: read.status, completedAt: read.completedAt });
+  }
+  if (existing.deleted) changes.deleted = 0;
+  return Object.keys(changes).length ? { ...existing, ...changes } : existing;
+}
+
 // --- Writing ---
 
 const escape = (s: string) => s.replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\n/g, "\\n");

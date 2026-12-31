@@ -1,6 +1,10 @@
 package com.claudecode.countdown.ui.calendar
 
+import com.claudecode.countdown.data.db.Task
+import com.claudecode.countdown.data.db.TaskList
 import com.claudecode.countdown.domain.MIN_BLOCK_MINUTES
+import com.claudecode.countdown.domain.allDayDue
+import com.claudecode.countdown.domain.timedDue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -78,6 +82,16 @@ data class QuickDraft(
             val end = start.plusMinutes(minutes.toLong())
             return QuickDraft(EventTime(date, start.toLocalTime(), end.toLocalDate(), end.toLocalTime(), allDay = false), event, pickedTimed = time != null || event)
         }
+    }
+
+    /** The draft as a task: due at its start, or on whole days when a span of days was typed. */
+    fun task(title: String): Task {
+        val days = time.allDay && time.endDate > time.startDate
+        val due = if (timed && !time.allDay) timedDue(time.startDate, time.start) else allDayDue(if (days) time.endDate else time.startDate)
+        return Task(
+            title = title, listId = TaskList.INBOX_ID, repeatRule = repeat, startAt = if (days) allDayDue(time.startDate).at else null,
+            dueAt = due.at, isAllDay = due.isAllDay, timeZone = due.timeZone,
+        )
     }
 
     /** The minutes of [day] the draft covers on the time grid; null when it is not there. */

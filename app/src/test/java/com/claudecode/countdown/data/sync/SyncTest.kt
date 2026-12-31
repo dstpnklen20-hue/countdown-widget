@@ -23,6 +23,8 @@ import java.time.Instant
 
 /** Behaves like supabase/schema.sql: older versions never overwrite newer ones, pulls in server order. */
 private class FakeServer : SyncApi {
+    /** The next push of this table is stored, but its answer never comes. */
+    var loseAnswerOf: SyncTable? = null
     val records = LinkedHashMap<Pair<String, String>, RemoteRecord>()
     private var clock = Instant.parse("2026-01-01T00:00:00Z")
 
@@ -33,6 +35,7 @@ private class FakeServer : SyncApi {
             clock = clock.plusMillis(1)
             this.records[r.kind to r.id] = r.copy(data = org.json.JSONObject(r.data.toString()), serverAt = clock)
         }
+        if (records.any { it.kind == loseAnswerOf?.table }) { loseAnswerOf = null; throw java.io.IOException("no answer") }
     }
 
     override suspend fun delete(kind: String, ids: List<String>) {
@@ -52,11 +55,11 @@ private class MemoryMarks : SyncMarks {
     override var baseFilled = false
 }
 
-private class Device(context: Context, server: SyncApi, clock: () -> Long) {
+private class Device(context: Context, server: SyncApi, clock: () -> Long, base: SyncBase = MemoryBase()) {
     val db = AppDatabase.build(context, inMemory = true)
     val store = RowStore(db)
     val repo = TaskRepository(db) {}
-    val engine = SyncEngine(store, server, MemoryMarks(), clock)
+    val engine = SyncEngine(store, server, MemoryMarks(), clock, base)
     suspend fun sync(dedupeAll: Boolean = false, reconcile: Boolean = false) = withContext(Dispatchers.IO) { engine.run(dedupeAll, reconcile) }
 }
 
@@ -283,6 +286,51 @@ class SyncTest {
         tick()
         a.sync(); b.sync(); a.sync()
         assertEquals(listOf(4, 4), listOf(a, b).map { it.db.habitDao().checkIn(habit.id, 100)!!.count })
+    }
+
+    /** A push whose answer is lost comes back with the next pull: it is this device's own version, not another's edit. */
+    private fun revertAfterALostAnswer(base: SyncBase) = runBlocking {
+        val d = Device(context, server, clock, base)
+        val task = d.repo.create(Task(title = "Отчёт", createdAt = time))
+        val habit = Habit(name = "Вода", goal = 8, createdAt = time)
+        d.db.habitDao().upsert(habit)
+        d.db.habitDao().upsertCheckIn(HabitCheckIn(habitId = habit.id, day = 100, count = 1, createdAt = time, updatedAt = time))
+        tick(); d.sync(); tick()
+        suspend fun edit(priority: Int, count: Int) {
+            d.db.taskDao().upsert(d.repo.get(task.id)!!.let { it.copy(priority = priority, updatedAt = maxOf(time, it.updatedAt + 1)) })
+            d.db.habitDao().upsertCheckIn(d.db.habitDao().checkIn(habit.id, 100)!!.copy(count = count, updatedAt = time))
+        }
+        for (table in listOf(SyncTable.TASKS, SyncTable.CHECKINS)) {
+            edit(priority = 3, count = 2)
+            server.loseAnswerOf = table
+            runCatching { d.sync() }
+            tick()
+            edit(priority = 0, count = 3)
+            tick(); d.sync(); tick(); d.sync()
+            assertEquals(0 to 3, d.repo.get(task.id)!!.priority to d.db.habitDao().checkIn(habit.id, 100)!!.count)
+            tick()
+            edit(priority = 0, count = 1)
+            tick(); d.sync(); tick()
+        }
+        d.db.close()
+    }
+
+    @Test
+    fun anUndoneEditStaysUndoneWhenTheAnswerWasLost() = revertAfterALostAnswer(MemoryBase())
+
+    @Test
+    fun theSameWithTheStoredBase() = StoredBase(context).run { clear(); revertAfterALostAnswer(this); close() }
+
+    @Test
+    fun arrivedRowsAreReportedEvenIfSendingFails() = runBlocking {
+        a.repo.create(Task(title = "С телефона", createdAt = time))
+        tick(); a.sync()
+        b.repo.create(Task(title = "С планшета", createdAt = time))
+        tick()
+        var told = 0
+        server.loseAnswerOf = SyncTable.TASKS
+        runCatching { withContext(Dispatchers.IO) { b.engine.run { told++ } } }
+        assertEquals(1, told)
     }
 
     @Test

@@ -243,6 +243,13 @@ export function nextOccurrence(t: Task, completedAt: number, catchUp = true): Ta
   };
 }
 
+/** The moment [at] of the task that many days later, at the same time of day in the task's zone. */
+export function daysLater(t: Task, at: number | null, days: number): number | null {
+  if (at == null) return null;
+  const z = taskZone(t);
+  return epochAt(plusDays(localDateOf(at, z), days), localTimeOf(at, z), z);
+}
+
 export function repeatDescription(t: Task): string | null {
   const r = parseRule(t.repeatRule);
   return r ? describe(r) : null;

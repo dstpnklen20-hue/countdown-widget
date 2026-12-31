@@ -3,10 +3,15 @@ package com.claudecode.countdown.data
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.claudecode.countdown.data.db.AppDatabase
+import com.claudecode.countdown.data.db.DisplayMode
+import com.claudecode.countdown.data.db.ReminderKind
 import com.claudecode.countdown.data.db.Task
 import com.claudecode.countdown.data.db.TaskStatus
 import com.claudecode.countdown.domain.SeriesScope
+import com.claudecode.countdown.domain.TaskFilter
 import com.claudecode.countdown.domain.allDayDue
+import com.claudecode.countdown.domain.localDateOf
+import com.claudecode.countdown.domain.nextOccurrence
 import com.claudecode.countdown.domain.dueDay
 import com.claudecode.countdown.domain.timedDue
 import com.claudecode.countdown.domain.today
@@ -132,5 +137,44 @@ class RepeatCompletionTest {
         val undo = repo.moveOccurrence(repo.get(task.id)!!, today(), task.copy(dueAt = allDayDue(today().plusDays(3)).at), SeriesScope.ONE)
         undo()
         assertEquals(emptyList<Task>(), repo.observeTrash().first())
+    }
+
+    @Test
+    fun datedSubtasksMoveWithTheSeries() = runBlocking {
+        val due = allDayDue(today())
+        val task = repo.create(Task(title = "Уборка", dueAt = due.at, isAllDay = true, repeatRule = "FREQ=WEEKLY"))
+        val sub = repo.create(Task(title = "Окна", parentId = task.id, dueAt = due.at, isAllDay = true, status = TaskStatus.DONE, completedAt = 1))
+        repo.setDone(repo.get(task.id)!!, true)
+        val moved = repo.get(sub.id)!!
+        assertEquals(TaskStatus.OPEN to today().plusDays(7), moved.status to moved.dueDay())
+    }
+
+    @Test
+    fun nightShiftsStayOnTheirWeekdayAndCountdownsRunToTheStart() = runBlocking {
+        val shift = repo.quickAdd("каждый понедельник с 23 до 1 дежурство", TaskFilter.Inbox, null, 0)
+        val next = shift.nextOccurrence(shift.dueAt!!)!!
+        for (t in listOf(shift, next)) assertEquals(java.time.DayOfWeek.MONDAY, localDateOf(t.startAt!!).dayOfWeek)
+        val concert = repo.quickAdd("Концерт завтра с 19 до 22", TaskFilter.Countdowns, null, 0)
+        assertEquals(null to timedDue(today().plusDays(1), LocalTime.of(19, 0)).at, concert.startAt to concert.dueAt)
+    }
+
+    @Test
+    fun aFileOfOnesOwnImportedBackChangesNothing() = runBlocking {
+        val due = allDayDue(today())
+        val at = timedDue(today(), LocalTime.of(10, 0)).at
+        val ids = listOf(
+            repo.create(Task(title = "Отчёт", priority = 3, color = 7, listId = "work", dueAt = due.at, isAllDay = true)).id,
+            repo.create(Task(title = "Сдано", status = TaskStatus.DONE, completedAt = 5, dueAt = due.at, isAllDay = true)).id,
+            repo.create(Task(title = "Отпуск", displayMode = DisplayMode.COUNTDOWN, dueAt = at)).id,
+            repo.saveEvent(Task(title = "Врач", isEvent = true, startAt = at, dueAt = at, calendarId = "c"), listOf(TaskRepository.ReminderSpec(5, kind = ReminderKind.ALARM))),
+        )
+        val before = ids.map { repo.get(it)!! }
+        val file = Ics.export(repo, before)
+        Ics.import(repo, file, null)
+        assertEquals(before, ids.map { repo.get(it)!! })
+        assertEquals(listOf(ReminderKind.ALARM), repo.remindersOf(ids[3]).map { it.kind })
+
+        Ics.import(repo, file.replace("SUMMARY:Отчёт", "SUMMARY:Отчёт за год"), null)
+        assertEquals(before[0].copy(title = "Отчёт за год"), repo.get(ids[0])!!.copy(updatedAt = before[0].updatedAt))
     }
 }

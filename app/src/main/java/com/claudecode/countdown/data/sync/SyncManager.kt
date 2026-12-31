@@ -14,6 +14,7 @@ import com.claudecode.countdown.data.db.AppDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class SyncStatus(
     /** Null when signed out. */
@@ -61,7 +63,12 @@ class SyncManager(
 
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val mutex = Mutex()
+    /** The wait before a sync; a new request starts it over. */
     private var pending: Job? = null
+    /** The sync itself: never cancelled by a new request, or it would not know what the server has stored. */
+    private var running: Job? = null
+    /** A run waits for the one under way: it will take every change made till then. */
+    private val queued = AtomicBoolean()
 
     private val _status = MutableStateFlow(SyncStatus(email = loadSession()?.email, lastSyncAt = prefs.getLong("lastSyncAt", 0).takeIf { it > 0 }))
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
@@ -153,6 +160,7 @@ class SyncManager(
     /** Stops syncing; the data stays on the device. */
     suspend fun signOut() {
         pending?.cancel()
+        running?.cancel()
         loadSession()?.let { SupabaseAuth.signOut(it) }
         prefs.edit().clear().commit()
         WorkManager.getInstance(context).cancelUniqueWork(WORK)
@@ -167,7 +175,7 @@ class SyncManager(
         pending?.cancel()
         pending = scope.launch {
             delay(delayMs)
-            syncNow()
+            if (queued.compareAndSet(false, true)) running = scope.launch { syncNow() }
         }
     }
 
@@ -180,6 +188,7 @@ class SyncManager(
 
     /** Returns false when the run failed (the error is in [status]). */
     suspend fun syncNow(): Boolean = mutex.withLock {
+        queued.set(false)
         if (loadSession() == null) return@withLock false
         _status.update { it.copy(running = true, error = null) }
         try {
@@ -188,14 +197,16 @@ class SyncManager(
             val dedupeAll = !prefs.getBoolean(KEY_DEDUPED_ALL, false)
             val start = System.currentTimeMillis()
             val reconcile = start - prefs.getLong(KEY_RECONCILED_AT, 0) !in 0..RECONCILE_EVERY_MS
-            val changed = withContext(Dispatchers.IO) { engine.run(dedupeAll, reconcile) }
+            withContext(Dispatchers.IO) { engine.run(dedupeAll, reconcile, onRemoteChanges) }
             if (dedupeAll) prefs.edit().putBoolean(KEY_DEDUPED_ALL, true).apply()
             if (reconcile) prefs.edit().putLong(KEY_RECONCILED_AT, start).apply()
             val at = System.currentTimeMillis()
             prefs.edit().putLong("lastSyncAt", at).apply()
             _status.update { it.copy(running = false, lastSyncAt = at, error = null) }
-            if (changed > 0) onRemoteChanges()
             true
+        } catch (e: CancellationException) {
+            _status.update { it.copy(running = false) }
+            throw e
         } catch (e: SyncException) {
             if (e.authLost && e.code != 401) {
                 prefs.edit().clear().commit()

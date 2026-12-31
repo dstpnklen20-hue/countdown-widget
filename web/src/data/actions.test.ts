@@ -1,9 +1,9 @@
 import { expect, test } from "vitest";
 import { plusDays } from "../core/date";
 import { allDayDue, dueDay, timedDue, todayDate } from "../domain/dates";
-import { matches } from "../domain/tasks";
+import { matches, nextOccurrence } from "../domain/tasks";
 import { Actions } from "./actions";
-import { nameUuid } from "./ics";
+import { nameUuid, parseIcs, writeIcs } from "./ics";
 import { type Kind, type Tables, blank, idOf, inTrash } from "./model";
 import type { Rows } from "./store";
 
@@ -191,4 +191,48 @@ test("a deleted tag comes back on the same tasks", () => {
   expect(actions.tagNames(task.id)).toEqual([]);
   undo();
   expect(actions.tagNames(task.id)).toEqual(["работа"]);
+});
+
+test("a file of one's own, imported back, changes nothing; an edited one changes just that", () => {
+  const store = memory();
+  const actions = new Actions(store);
+  const due = allDayDue(today).at, at = timedDue(today, 10 * 60).at;
+  const made = [
+    actions.createTask({ title: "Отчёт", priority: 3, color: 7, listId: "work", dueAt: due, isAllDay: 1 }),
+    actions.createTask({ title: "Сдано", status: "DONE", completedAt: 5, dueAt: due, isAllDay: 1 }),
+    actions.createTask({ title: "Отпуск", displayMode: "COUNTDOWN", dueAt: at }),
+    store.get("tasks", actions.saveEvent(blank.task({ title: "Врач", isEvent: 1, startAt: at, dueAt: at, eventType: "AWAY", calendarId: "c" }), [{ offsetMinutes: 5, kind: "ALARM" }]))!,
+  ].map((t) => store.get("tasks", t.id)!);
+  const file = writeIcs(made.map((t) => ({ task: t, reminders: actions.reminders(t.id).map((r) => r.offsetMinutes ?? 0) })));
+  actions.importIcs(parseIcs(file), null);
+  for (const t of made) expect(store.get("tasks", t.id)).toBe(t);
+  expect(actions.reminders(made[3].id).map((r) => r.kind)).toEqual(["ALARM"]);
+
+  actions.importIcs(parseIcs(file.replace("SUMMARY:Отчёт", "SUMMARY:Отчёт за год")), null);
+  expect(store.get("tasks", made[0].id)).toMatchObject({ title: "Отчёт за год", priority: 3, color: 7, listId: "work", dueAt: due });
+});
+
+test("a night shift on Mondays stays on Mondays", () => {
+  const actions = new Actions(memory());
+  const task = actions.quickAdd("каждый понедельник с 23 до 1 дежурство", "inbox")!;
+  const next = nextOccurrence(task, task.dueAt!)!;
+  for (const t of [task, next]) expect(new Date(t.startAt!).getDay()).toBe(1);
+});
+
+test("a countdown runs to the start", () => {
+  const actions = new Actions(memory());
+  const task = actions.quickAdd("Концерт завтра с 19 до 22", "countdowns")!;
+  expect([task.startAt, task.dueAt]).toEqual([null, timedDue(plusDays(today, 1), 19 * 60).at]);
+});
+
+test("dated subtasks move with the series, and undo brings them back", () => {
+  const store = memory();
+  const actions = new Actions(store);
+  const task = actions.createTask({ title: "Уборка", dueAt: allDayDue(today).at, isAllDay: 1, repeatRule: "FREQ=WEEKLY" });
+  const sub = actions.createTask({ title: "Окна", parentId: task.id, dueAt: allDayDue(today).at, isAllDay: 1, status: "DONE", completedAt: 1 });
+  const undo = actions.setDone(store.get("tasks", task.id)!, true);
+  expect(store.get("tasks", sub.id)!.status).toBe("OPEN");
+  expect(dueDay(store.get("tasks", sub.id)!)).toBe(plusDays(today, 7));
+  undo();
+  expect(store.get("tasks", sub.id)).toMatchObject({ status: "DONE", dueAt: allDayDue(today).at });
 });
