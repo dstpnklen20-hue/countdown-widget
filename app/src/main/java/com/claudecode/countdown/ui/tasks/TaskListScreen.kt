@@ -135,6 +135,7 @@ import com.claudecode.countdown.ui.PriorityCheckbox
 import com.claudecode.countdown.ui.PriorityMenu
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import com.claudecode.countdown.domain.calendarTitle
 import com.claudecode.countdown.domain.parseQuickAdd
 import com.claudecode.countdown.domain.today
 import com.claudecode.countdown.ui.formatDay
@@ -611,7 +612,7 @@ fun TaskRow(
         PriorityCheckbox(task.isDone || completing, task.priority, toggle, small = compact)
         Column(Modifier.weight(1f).padding(vertical = if (compact) 3.dp else 6.dp)) {
             Text(
-                task.title,
+                task.calendarTitle,
                 style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -695,7 +696,10 @@ private fun ParsedPreview(parsed: QuickAddResult, pickedDue: Due?, pickedPriorit
     val chips = buildList {
         val date = parsed.date
         if (pickedDue == null && date != null) {
-            add("📅 " + formatDay(date, today) + (parsed.time?.let { ", %02d:%02d".format(it.hour, it.minute) } ?: ""))
+            val time = parsed.time
+            val until = time?.let { parsed.endTime ?: parsed.durationMinutes?.let { m -> time.plusMinutes(m.toLong()) } }
+            val times = listOfNotNull(time, until).joinToString("–") { "%02d:%02d".format(it.hour, it.minute) }
+            add("📅 " + formatDay(date, today) + (parsed.endDate?.let { " – " + formatDay(it, today) } ?: "") + if (times.isEmpty()) "" else ", $times")
         }
         parsed.repeat?.let { add("⟳ " + it.describe()) }
         // Priority by name and category, not just the flag's colour.
@@ -777,7 +781,7 @@ fun QuickAddSheet(
                 awaitFrame()
                 runCatching { focus.requestFocus() }
             }
-            val parsed = remember(text) { if (text.isBlank()) null else parseQuickAdd(text) }
+            val parsed = remember(text) { if (text.isBlank()) null else parseQuickAdd(text, lengthNeedsTime = true) }
             // Also before typing, so a priority picked with the flag shows its category right away.
             if (parsed != null || priority != Priority.NONE) ParsedPreview(parsed ?: parseQuickAdd(""), due, priority)
             Row(verticalAlignment = Alignment.CenterVertically) {

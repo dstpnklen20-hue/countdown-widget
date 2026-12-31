@@ -2,6 +2,7 @@ package com.claudecode.countdown.domain
 
 import com.claudecode.countdown.data.db.RepeatFrom
 import com.claudecode.countdown.data.db.Task
+import com.claudecode.tiktak.core.Freq
 import com.claudecode.tiktak.core.RepeatRule
 import java.time.Duration
 import java.time.LocalDate
@@ -36,14 +37,28 @@ val Task.calendarTitle: String get() = if (parentId != null) "↳ $title" else t
 private const val MAX_SPAN_DAYS = 62L
 
 /**
+ * A day to go on from instead of [day], just before [target]: whole periods later, so the rule gives
+ * the same days from it. A series begun years ago needs no walk through all of them. Counted, monthly
+ * and yearly rules start from [day] itself.
+ */
+private fun RepeatRule.skipAhead(day: LocalDate, target: LocalDate): LocalDate {
+    if (count != null || (freq != Freq.DAILY && freq != Freq.WEEKLY)) return day
+    val period = interval * (if (freq == Freq.WEEKLY) 7L else 1L)
+    val periods = ChronoUnit.DAYS.between(day, target) / period - 1
+    return if (periods > 0) day.plusDays(periods * period) else day
+}
+
+/**
  * Entries for [start]..[end] inclusive. Repeating open tasks and events are expanded into their
  * future occurrences (not for "repeat from completion", whose dates are unknown in advance).
+ * The rule is followed in the entry's own zone: "every weekday at 9" set in Baku is Sunday to
+ * Thursday evening in Los Angeles, not Monday to Friday.
  */
 fun calendarEntries(
     tasks: List<Task>,
     start: LocalDate,
     end: LocalDate,
-    maxPerTask: Int = 400,
+    maxPerTask: Int = 5_000,
     zone: ZoneId = ZoneId.systemDefault(),
 ): Map<LocalDate, List<CalendarEntry>> {
     val out = mutableListOf<CalendarEntry>()
@@ -56,17 +71,20 @@ fun calendarEntries(
         }
         val skipped = task.skippedDays()
         // An open task always stands on its own day (the lists show it there too); only later repeats are skipped.
-        if (day <= last && (day !in skipped || !task.isEvent)) add(day, projected = false)
+        val offset = if (task.repeatRule != null) task.seriesOffset(zone) else 0
+        val own = day.plusDays(offset)
+        if (day <= last && (own !in skipped || !task.isEvent)) add(day, projected = false)
         if ((task.isDone && !task.isEvent) || task.repeatFrom == RepeatFrom.COMPLETION) continue
         var rule = RepeatRule.parse(task.repeatRule) ?: continue
-        var current = day
+        var current = rule.skipAhead(own, start)
         var steps = 0
         while (steps++ < maxPerTask) {
             val next = rule.nextAfter(current) ?: break
-            if (next > last) break
+            val here = next.minusDays(offset)
+            if (here > last) break
             rule = rule.advanced()
             current = next
-            if (next >= start && next !in skipped) add(next, projected = true)
+            if (here >= start && next !in skipped) add(here, projected = true)
         }
     }
     return out.groupBy { it.date }.mapValues { (_, list) ->

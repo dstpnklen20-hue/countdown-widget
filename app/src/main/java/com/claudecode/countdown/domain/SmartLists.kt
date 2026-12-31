@@ -65,11 +65,25 @@ fun Task.dueDay(deviceZone: ZoneId = ZoneId.systemDefault()): LocalDate? {
     return Instant.ofEpochMilli(due).atZone(zone).toLocalDate()
 }
 
+/**
+ * The day the task belongs to in the lists: the day it starts, for one that runs past midnight
+ * (23:00–01:00 is tonight's, not tomorrow's); else its due day. tasks.ts has the same.
+ */
+fun Task.taskDay(zone: ZoneId = ZoneId.systemDefault()): LocalDate? =
+    if (durationMinutes != null) localDateOf(startAt!!, zone) else dueDay(zone)
+
 fun Task.isOverdue(now: Long, today: LocalDate, zone: ZoneId = ZoneId.systemDefault()): Boolean {
     if (isDone) return false
-    val day = dueDay(zone) ?: return false
+    val day = taskDay(zone) ?: return false
     return if (isAllDay) day < today else (dueAt ?: Long.MAX_VALUE) < now && day <= today
 }
+
+/**
+ * Tasks whose list is gone (deleted on another device while they were added or edited here) show in
+ * the Inbox instead of nowhere; an edit then really moves them there. tasks.ts has the same.
+ */
+fun List<Task>.withHome(listIds: Set<String>): List<Task> =
+    map { if (it.listId == TaskList.INBOX_ID || it.listId in listIds) it else it.copy(listId = TaskList.INBOX_ID, sectionId = null) }
 
 private val taskOrder = compareBy<Task>({ it.dueAt == null }, { it.dueAt }, { -it.priority }, { it.sortOrder }, { it.createdAt })
 
@@ -84,7 +98,7 @@ fun matches(
     if (task.displayMode == DisplayMode.COUNTDOWN) return filter == TaskFilter.Countdowns
     // Events (sleep, lunch) only take time in the calendar; there is nothing to do about them.
     if (task.isEvent) return false
-    val day = task.dueDay(zone)
+    val day = task.taskDay(zone)
     return when (filter) {
         TaskFilter.Inbox -> task.listId == TaskList.INBOX_ID
         TaskFilter.All -> true
@@ -164,11 +178,12 @@ private fun byList(tasks: List<Task>, listOrder: Map<String, Int>): List<TaskGro
 private fun groupByDate(open: List<Task>, now: Long, today: LocalDate, zone: ZoneId): List<TaskGroup> {
     val buckets = linkedMapOf<Pair<GroupKind, LocalDate?>, MutableList<Task>>()
     for (task in open.sortedWith(taskOrder)) {
-        val day = task.dueDay(zone)
+        val day = task.taskDay(zone)
         val key = when {
             day == null -> GroupKind.NO_DATE to null
-            task.isOverdue(now, today, zone) || day < today -> GroupKind.OVERDUE to null
-            day == today -> GroupKind.TODAY to day
+            task.isOverdue(now, today, zone) || task.dueDay(zone)!! < today -> GroupKind.OVERDUE to null
+            // Begun last night and still going: today's.
+            day <= today -> GroupKind.TODAY to today
             day == today.plusDays(1) -> GroupKind.TOMORROW to day
             day < today.plusDays(7) -> GroupKind.DAY to day
             else -> GroupKind.LATER to null

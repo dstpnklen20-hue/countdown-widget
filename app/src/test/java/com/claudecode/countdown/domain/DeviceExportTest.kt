@@ -37,6 +37,17 @@ class DeviceExportTest {
     }
 
     @Test
+    fun aNightShiftRepeatsOnTheDaysItStarts() {
+        // Monday 23:00 to Tuesday 1:00: the series is kept by its end days.
+        val shift = Task(title = "Смена", startAt = at(monday, 23), dueAt = at(monday.plusDays(1), 1), repeatRule = "FREQ=WEEKLY;UNTIL=20261201;BYDAY=TU", timeZone = zone.id)
+        assertEquals("FREQ=WEEKLY;BYDAY=MO;UNTIL=20261130T205959Z", exportedEvents(listOf(shift), now, zone).single().rrule)
+        val file = com.claudecode.countdown.data.Ics.write(listOf(com.claudecode.countdown.data.IcsItem(shift.copy(exDates = "2026-11-10"), emptyList())), zone)
+        assertTrue(file, "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20261130" in file && "EXDATE:20261109T200000Z" in file)
+        val back = com.claudecode.countdown.data.Ics.parse(file, zone).single().task
+        assertEquals("2026-11-10" to "FREQ=WEEKLY;BYDAY=TU;UNTIL=20261201", back.exDates to back.repeatRule)
+    }
+
+    @Test
     fun allDayEventsRunFromUtcMidnightToTheDayAfter() {
         val vacation = Task(
             title = "Отпуск", isEvent = true, isAllDay = true, timeZone = zone.id,

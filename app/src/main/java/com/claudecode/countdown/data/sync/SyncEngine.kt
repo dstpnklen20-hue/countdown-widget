@@ -40,17 +40,21 @@ interface SyncMarks {
     var pulledUpTo: Instant?
     /** "table|id" of records to remove from the server. */
     var pendingDeletes: Set<String>
+    /** Whether [SyncBase] knows every row: devices that synced before it existed fill it once. */
+    var baseFilled: Boolean
 }
 
 /**
- * One sync run: push local changes, then pull everyone else's and merge them (the newer version of
- * a record wins). Safe to repeat: every step is idempotent.
+ * One sync run: pull what others changed and merge it with what changed here (field by field, see
+ * [mergeRows]), then push. Pulling comes first: a push replaces the server's row as a whole, so it
+ * must already hold the other side's edit. Safe to repeat: every step is idempotent.
  */
 class SyncEngine(
     private val store: RowStore,
     private val api: SyncApi,
     private val marks: SyncMarks,
     private val clock: () -> Long = System::currentTimeMillis,
+    private val base: SyncBase = MemoryBase(),
 ) {
     companion object {
         private const val BATCH = 500
@@ -64,20 +68,26 @@ class SyncEngine(
      * Returns how many records changed on this device. Copies of one thing made on two devices
      * are merged after the pull (see [Deduplicator]); [dedupeAll] merges every such group, not
      * only those with a newly arrived row. [reconcile] also compares every row with the server's
-     * version and sends what the server lacks (see [pushMissing]).
+     * version and sends what the server lacks (see [pushMissing]). [onArrived] is called once the rows
+     * of other devices are stored here, even if sending ours fails afterwards.
      */
-    suspend fun run(dedupeAll: Boolean = false, reconcile: Boolean = false): Int {
+    suspend fun run(dedupeAll: Boolean = false, reconcile: Boolean = false, onArrived: suspend () -> Unit = {}): Int {
+        // Rows removed for good here must not come back with the pull.
+        pushDeletes()
+        var changed = 0
+        try {
+            val pulled = pull { changed += it }
+            if (pulled.superseded.isNotEmpty()) {
+                marks.pendingDeletes = marks.pendingDeletes + pulled.superseded.map { "${it.table.table}|${it.id}" }
+            }
+            changed += store.dedupe(if (dedupeAll) null else pulled.arrived, clock)
+        } finally {
+            if (changed > 0) onArrived()
+        }
+        pushDeletes()
         push()
         if (reconcile) pushMissing()
-        val pulled = pull()
-        if (pulled.superseded.isNotEmpty()) {
-            marks.pendingDeletes = marks.pendingDeletes + pulled.superseded.map { "${it.table.table}|${it.id}" }
-            pushDeletes()
-        }
-        val merged = store.dedupe(if (dedupeAll) null else pulled.arrived, clock)
-        // The merge is a local edit: send it now rather than on the next run.
-        if (merged > 0) push()
-        return pulled.changed + merged
+        return changed
     }
 
     fun forget(table: SyncTable, ids: Collection<String>) {
@@ -90,12 +100,21 @@ class SyncEngine(
         val since = marks.pushedUpTo
         for (table in SyncTable.entries) {
             val records = store.changedSince(table, since).map { table.record(it) }
-            for (chunk in records.chunked(BATCH)) api.upsert(chunk)
+            for (chunk in records.chunked(BATCH)) send(table, chunk)
+            // Everything written before this run is on the server now, in this version or a newer one.
+            if (!marks.baseFilled) base.fill(table, store.all(table).filter { it.optLong("updatedAt") < mark })
         }
+        marks.baseFilled = true
         pushDeletes()
         // A write stamped just before the mark may commit just after the read above: the margin
         // sends such rows again next time (the server ignores versions it already has).
         marks.pushedUpTo = mark - PUSH_MARGIN_MS
+    }
+
+    private suspend fun send(table: SyncTable, records: List<RemoteRecord>) {
+        base.sending(table, records.map { it.data })
+        api.upsert(records)
+        base.put(table, records.map { it.data })
     }
 
     /**
@@ -110,7 +129,7 @@ class SyncEngine(
                 val known = server[table.table to table.idOf(row)]
                 if (known == null) row.optLong("deleted") == 0L else row.optLong("updatedAt") > known
             }.map { table.record(it) }
-            for (chunk in records.chunked(BATCH)) api.upsert(chunk)
+            for (chunk in records.chunked(BATCH)) send(table, chunk)
         }
     }
 
@@ -126,17 +145,20 @@ class SyncEngine(
         val pending = marks.pendingDeletes
         if (pending.isEmpty()) return
         for ((kind, keys) in pending.groupBy { it.substringBefore('|') }) {
-            for (chunk in keys.map { it.substringAfter('|') }.chunked(100)) api.delete(kind, chunk)
+            for (chunk in keys.map { it.substringAfter('|') }.chunked(100)) {
+                api.delete(kind, chunk)
+                SyncTable.byTable(kind)?.let { base.remove(it, chunk) }
+            }
         }
         marks.pendingDeletes = marks.pendingDeletes - pending
     }
 
-    private class Pulled(val changed: Int, val superseded: List<Superseded>, val arrived: Map<SyncTable, Set<String>>)
+    private class Pulled(val superseded: List<Superseded>, val arrived: Map<SyncTable, Set<String>>)
 
-    private suspend fun pull(): Pulled {
+    /** [onStored] gets how many rows each part of the pull changed here. */
+    private suspend fun pull(onStored: (Int) -> Unit): Pulled {
         var since = marks.pulledUpTo?.minus(OVERLAP)
         var newest = marks.pulledUpTo
-        var changed = 0
         val superseded = mutableListOf<Superseded>()
         val arrived = HashMap<SyncTable, MutableSet<String>>()
         while (true) {
@@ -145,8 +167,8 @@ class SyncEngine(
             // Parents before children, in the order the tables are declared.
             for (table in SyncTable.entries) {
                 val rows = byTable[table] ?: continue
-                val result = store.merge(table, rows.map { it.data })
-                changed += result.changed
+                val result = store.merge(table, rows.map { it.data }, base, clock)
+                onStored(result.changed)
                 superseded += result.superseded
                 arrived.getOrPut(table) { HashSet() } += result.arrived
             }
@@ -157,6 +179,6 @@ class SyncEngine(
             if (page.size < PAGE) break
         }
         marks.pulledUpTo = newest
-        return Pulled(changed, superseded, arrived)
+        return Pulled(superseded, arrived)
     }
 }

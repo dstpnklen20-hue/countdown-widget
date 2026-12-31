@@ -44,7 +44,7 @@ export function describe(r: RepeatRule): string {
     case "WEEKLY": {
       const days = r.byDay.map((w) => w.day).sort((a, b) => a - b);
       if (n === 1 && days.join() === WEEKDAYS.join()) base = "По будням";
-      else if (n === 1 && days.length === 1) base = `Каждую неделю в ${DAY_ACC[days[0]]}`;
+      else if (n === 1 && days.length === 1) base = `Каждую неделю ${days[0] === 2 ? "во" : "в"} ${DAY_ACC[days[0]]}`;
       else {
         const head = n === 1 ? "Каждую неделю" : `Каждые ${n} ${plural(n, "неделю", "недели", "недель")}`;
         base = days.length ? head + ": " + days.map((d) => SHORT_DAYS[d]).join(", ") : head;

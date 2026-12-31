@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { type LocalDate, daysBetween, formatTime, parseTime, plusDays } from "../core/date";
+import { type LocalDate, daysBetween, plusDays } from "../core/date";
+import { parseRule } from "../core/repeatRule";
 import type { ReminderSpec } from "../data/actions";
 import { INBOX_ID, PERSONAL_CALENDAR_ID, type Task, blank, cssColor } from "../data/model";
 import { allDayDue, dayOf, dueDay, localTimeOf, timedDue, todayDate } from "../domain/dates";
-import { type SeriesScope, SCOPES, atOccurrence } from "../domain/series";
+import { type SeriesScope, SCOPES, atOccurrence, movedRule } from "../domain/series";
 import { repeatDescription } from "../domain/tasks";
-import { MenuButton, Swatches } from "./common";
+import { DateField, MenuButton, ScopeAsk, Swatches, TimeField, TitleField } from "./common";
 import { useData, useToday } from "./context";
 import { CALENDAR_COLORS, REMINDER_PRESETS, formatEventSpan, reminderLabel } from "./format";
 import { EntryCard } from "./EntryCard";
@@ -44,6 +45,8 @@ function withStart(s: Span, date: LocalDate, time: number): Span {
 
 function withEnd(s: Span, date: LocalDate, time: number): Span {
   let endDate = date;
+  // It ran past midnight only because of its times: a later time brings it back to its day.
+  if (!s.allDay && date === s.endDate && date === plusDays(s.startDate, 1) && s.end <= s.start && time > s.start) endDate = s.startDate;
   if (!s.allDay && date === s.startDate && time <= s.start) endDate = plusDays(date, 1);
   if (endDate < s.startDate) endDate = s.startDate;
   return { ...s, endDate, end: time };
@@ -57,6 +60,11 @@ function apply(s: Span, t: Task): Task {
   }
   const a = timedDue(s.startDate, s.start), b = timedDue(s.endDate, s.end);
   return { ...t, startAt: a.at, dueAt: Math.max(b.at, a.at), isAllDay: 0, timeZone: a.timeZone };
+}
+
+/** Calendars switched off in this browser (useCalendarSettings). */
+function hiddenCalendars(): string[] {
+  try { return JSON.parse(localStorage.getItem("tiktak.cal.hidden") ?? "[]"); } catch { return []; }
 }
 
 const EVENT_TYPES: { key: string | null; label: string }[] = [
@@ -91,7 +99,7 @@ export function EventEditor({ draft, onClose, onTask, onPreview }: {
   const [reminders, setReminders] = useState<ReminderSpec[]>(() =>
     master ? actions.reminders(master.id).filter((r) => r.absoluteAt == null).map((r) => ({ offsetMinutes: r.offsetMinutes ?? 0, kind: r.kind }))
       : actions.defaultReminders(base.calendarId, !!base.isAllDay));
-  const [ask, setAsk] = useState<null | "save" | "delete">(null);
+  const [ask, setAsk] = useState<null | "save" | "delete" | "task" | "leave">(null);
   const [dateOpen, setDateOpen] = useState(isNew);
   const [moreOpen, setMoreOpen] = useState(false);
   /** A new entry can be a task instead: same title and time, a checkbox instead of a calendar. */
@@ -122,9 +130,15 @@ export function EventEditor({ draft, onClose, onTask, onPreview }: {
       toast({ text: `Задача «${title.trim() || "(Без названия)"}» создана` });
       return onTask(id, draft.anchor);
     }
-    if (isNew) actions.saveEvent(edited(), reminders);
-    else actions.saveEvent(edited(), reminders, store.get("tasks", master.id) ?? master, occurrence, scope);
+    let undo: (() => void) | undefined;
+    if (isNew) actions.saveEvent(edited(), reminders, undefined, undefined, "ALL", (u) => { undo = u; });
+    else if (canClose) return onClose();
+    else actions.saveEvent(edited(), reminders, store.get("tasks", master.id) ?? master, occurrence, scope, (u) => { undo = u; });
     onClose();
+    // An event of a calendar that is switched off would seem to vanish: say where it went.
+    if (hiddenCalendars().includes(calendarId)) {
+      toast({ text: `Сохранено в календаре «${calendars.find((c) => c.id === calendarId)?.name ?? ""}», он сейчас скрыт («Календари и вид»)`, undo });
+    } else toast({ text: isNew ? "Событие создано" : "Событие изменено", undo });
   };
 
   const remove = (scope: SeriesScope) => {
@@ -138,13 +152,29 @@ export function EventEditor({ draft, onClose, onTask, onPreview }: {
     if (!master) return;
     const c = actions.duplicate(store.get("tasks", master.id) ?? master, occurrence);
     onClose();
-    toast({ text: `Копия: «${c.title}»` });
+    toast({ text: `Копия: «${c.title}»${repeating ? ", без повтора" : ""}`, undo: () => actions.uncreate(c.id) });
   };
 
-  const makeTask = () => {
+  const makeTask = (scope: SeriesScope = "ALL") => {
     if (!master) return;
-    actions.update({ ...(store.get("tasks", master.id) ?? master), isEvent: 0 });
+    const now = store.get("tasks", master.id) ?? master;
+    if (scope === "ONE") {
+      let undo: (() => void) | undefined;
+      const id = actions.saveEvent({ ...atOccurrence(now, occurrence!), isEvent: 0 }, reminders, now, occurrence, "ONE", (u) => { undo = u; });
+      toast({ text: "Это событие теперь задача, остальные на месте", undo });
+      return onTask(id, draft.anchor);
+    }
+    const undo = actions.update({ ...now, isEvent: 0 });
+    toast({ text: repeating ? "Все события серии теперь задача" : "Теперь это задача", undo });
     onTask(master.id, draft.anchor);
+  };
+
+  /** A new day for the start: the weekday of a weekly repeat chosen before goes with it. */
+  const setStart = (date: LocalDate, time: number) => {
+    const days = daysBetween(span.startDate, date);
+    // An unchanged rule of a series is moved when it is saved (editSeries).
+    if (days && repeat && (isNew || repeat !== master?.repeatRule) && (parseRule(repeat)?.byDay.length ?? 0) <= 1) setRepeat(movedRule(repeat, days, date));
+    setSpan(withStart(span, date, time));
   };
 
   const setAllDay = (allDay: boolean) => {
@@ -158,9 +188,13 @@ export function EventEditor({ draft, onClose, onTask, onPreview }: {
   const started = useRef(state);
   const canClose = isNew ? !title.trim() : state === started.current;
 
+  /** Closing by the cross, Esc or a click elsewhere asks first when something was typed. */
+  const leave = () => (canClose ? onClose() : setAsk("leave"));
+  const trySave = () => (repeating && !canClose ? setAsk("save") : save());
+
   const presets = span.allDay ? ALL_DAY_PRESETS : REMINDER_PRESETS;
   return (
-    <EntryCard anchor={draft.anchor} label={isNew ? (asTask ? "Новая задача" : "Новое событие") : "Событие"} canClose={canClose} onClose={onClose}>
+    <EntryCard anchor={draft.anchor} label={isNew ? (asTask ? "Новая задача" : "Новое событие") : "Событие"} canClose={canClose} onClose={onClose} onAsk={() => setAsk("leave")}>
       {isNew && (
         <div className="card-head">
           <div className="seg" role="group" aria-label="Что создать">
@@ -175,21 +209,19 @@ export function EventEditor({ draft, onClose, onTask, onPreview }: {
         </button>
         {repeat && <Icon name="repeat" size={14} color="var(--muted)" />}
         <div className="spacer" />
-        <button className="icon-btn" aria-label="Закрыть" onClick={onClose}><Icon name="close" size={18} /></button>
+        <button className="icon-btn" aria-label="Закрыть" onClick={leave}><Icon name="close" size={18} /></button>
       </div>
       <div className="card-body">
         {dateOpen && (
           <div className="card-section">
             <label className="row"><input type="checkbox" checked={span.allDay} onChange={(e) => setAllDay(e.target.checked)} />Весь день</label>
             <div className="two">
-              <input className="field" type="date" value={span.startDate} aria-label="Начало, дата" onChange={(e) => e.target.value && setSpan(withStart(span, e.target.value, span.start))} />
-              {!span.allDay && <input className="field" type="time" value={formatTime(span.start)} aria-label="Начало, время"
-                onChange={(e) => { const t = parseTime(e.target.value); if (t != null) setSpan(withStart(span, span.startDate, t)); }} />}
+              <DateField value={span.startDate} label="Начало, дата" onChange={(d) => setStart(d, span.start)} />
+              {!span.allDay && <TimeField value={span.start} label="Начало, время" onChange={(t) => setStart(span.startDate, t)} />}
             </div>
             <div className="two">
-              <input className="field" type="date" value={span.endDate} aria-label="Конец, дата" onChange={(e) => e.target.value && setSpan(withEnd(span, e.target.value, span.end))} />
-              {!span.allDay && <input className="field" type="time" value={formatTime(span.end)} aria-label="Конец, время"
-                onChange={(e) => { const t = parseTime(e.target.value); if (t != null) setSpan(withEnd(span, span.endDate, t)); }} />}
+              <DateField value={span.endDate} label="Конец, дата" onChange={(d) => setSpan(withEnd(span, d, span.end))} />
+              {!span.allDay && <TimeField value={span.end} label="Конец, время" onChange={(t) => setSpan(withEnd(span, span.endDate, t))} />}
             </div>
             <RepeatPicker day={span.startDate} rule={repeat} onChange={setRepeat} />
             <div className="prop">
@@ -209,8 +241,7 @@ export function EventEditor({ draft, onClose, onTask, onPreview }: {
             </div>
           </div>
         )}
-        <input className="plain detail-title" autoFocus={isNew} value={title} placeholder="Название" aria-label="Название"
-          onChange={(e) => setTitle(e.target.value)} onKeyDown={(e) => e.key === "Enter" && (repeating ? setAsk("save") : save())} />
+        <TitleField autoFocus={isNew} value={title} onChange={setTitle} onEnter={trySave} />
         <textarea className="plain" rows={Math.max(2, Math.min(content.split("\n").length, 14))} value={content} placeholder="Описание" aria-label="Описание" onChange={(e) => setContent(e.target.value)} />
         {!asTask && <div className="prop card-place">
           <span className="icon"><Icon name="place" size={16} /></span>
@@ -230,15 +261,16 @@ export function EventEditor({ draft, onClose, onTask, onPreview }: {
           <button className={`chip ${moreOpen ? "on" : ""}`} onClick={() => setMoreOpen(!moreOpen)}>+ Тип, цвет, отсчёт</button>
         </div>}
         {repeating && repeat !== master?.repeatRule && <div className="muted small">Новый повтор: {repeatDescription({ ...base, repeatRule: repeat })}</div>}
-        {ask && (
-          <div className="menu" style={{ position: "static" }} role="menu" aria-label={ask === "save" ? "Сохранить для" : "Удалить"}>
-            <div className="muted small" style={{ padding: "6px 12px" }}>{ask === "save" ? "Изменить повторяющееся событие:" : "Удалить повторяющееся событие:"}</div>
-            {SCOPES.map((sc) => (
-              <button key={sc.key} className={ask === "delete" && sc.key === "ALL" ? "error-text" : undefined}
-                onClick={() => (ask === "save" ? save(sc.key) : remove(sc.key))}>{sc.label}</button>
-            ))}
-            <button onClick={() => setAsk(null)}>Отмена</button>
-          </div>
+        {(ask === "save" || ask === "delete") && (
+          <ScopeAsk key={ask} title={ask === "save" ? "Изменить повторяющееся событие:" : "Удалить повторяющееся событие:"} options={SCOPES}
+            danger={ask === "delete" ? "ALL" : undefined} onPick={(k) => (ask === "save" ? save(k) : remove(k))} onCancel={() => setAsk(null)} />
+        )}
+        {ask === "task" && (
+          <ScopeAsk title="Сделать задачей:" options={SCOPES.filter((sc) => sc.key !== "FOLLOWING")} onPick={makeTask} onCancel={() => setAsk(null)} />
+        )}
+        {ask === "leave" && (
+          <ScopeAsk title={isNew ? "Сохранить введённое?" : "Сохранить изменения?"} options={[{ key: "SAVE", label: "Сохранить" }, { key: "DROP", label: "Не сохранять" }]} danger="DROP"
+            onPick={(k) => (k === "DROP" ? onClose() : trySave())} onCancel={() => setAsk(null)} />
         )}
       </div>
       <div className="card-foot">
@@ -262,12 +294,12 @@ export function EventEditor({ draft, onClose, onTask, onPreview }: {
                 void copyTaskLink(master.id).then((ok) => toast({ text: ok ? "Ссылка на событие скопирована" : "Браузер не дал скопировать ссылку" }));
               },
             },
-            { label: "Сделать задачей", icon: "done", onClick: makeTask },
+            { label: "Сделать задачей", icon: "done", onClick: () => (repeating ? setAsk("task") : makeTask()) },
             { label: "Удалить", icon: "trash", danger: true, onClick: () => (repeating ? setAsk("delete") : remove("ALL")) },
           ]} />
         )}
         {(isNew || !canClose) && <button className="btn" onClick={onClose}>Отмена</button>}
-        <button className="btn primary" onClick={() => (repeating ? setAsk("save") : save())}>Сохранить</button>
+        <button className="btn primary" onClick={trySave}>Сохранить</button>
       </div>
     </EntryCard>
   );

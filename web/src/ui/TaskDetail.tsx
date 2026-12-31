@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { formatTime, parseTime } from "../core/date";
+import { type LocalDate, formatTime } from "../core/date";
 import { cssColor, INBOX_ID, type Task } from "../data/model";
-import { allDayDue, dueDay, localTimeOf, timedDue, todayDate } from "../domain/dates";
-import { durationMinutes, isDone, timeStart } from "../domain/tasks";
-import { Check, MenuButton, Swatches } from "./common";
-import { useData, useNow, useToday } from "./context";
+import { allDayDue, dueDay, localTimeOf, nowMinute, timedDue, todayDate } from "../domain/dates";
+import { type SeriesScope, TASK_SCOPES, atOccurrence, hasRepeats } from "../domain/series";
+import { durationMinutes, isDone, taskDay, timeStart } from "../domain/tasks";
+import { Check, DateField, MenuButton, ScopeAsk, Swatches, TimeField, TitleField } from "./common";
+import { useData, useDone, useNow, useToday } from "./context";
 import { PRIORITY_COLORS, PRIORITY_NAMES, REMINDER_PRESETS, formatDue, formatDuration, reminderLabel } from "./format";
 import { Icon } from "./icons";
 import { printTask } from "./printTask";
@@ -60,10 +61,14 @@ export async function copyTaskLink(id: string): Promise<boolean> {
   }
 }
 
-export function TaskDetail({ task, onClose, onOpen, onFocus }: {
-  task: Task; onClose: () => void; onOpen: (t: Task) => void; onFocus: (t: Task) => void;
+export function TaskDetail({ task, occurrence, onClose, onOpen, onFocus }: {
+  task: Task;
+  /** The repeat that was clicked in the calendar, when it isn't the nearest one. */
+  occurrence?: LocalDate;
+  onClose: () => void; onOpen: (t: Task) => void; onFocus: (t: Task) => void;
 }) {
   const { store, actions, toast } = useData();
+  const toggleDone = useDone();
   const today = useToday();
   const now = useNow();
   const fresh = () => store.get("tasks", task.id) ?? task;
@@ -73,6 +78,7 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
   const [newSub, setNewSub] = useState("");
   const [newTag, setNewTag] = useState("");
   const [dateOpen, setDateOpen] = useState(false);
+  const [askDelete, setAskDelete] = useState(false);
   // What is empty stays out of the way until asked for.
   const [adding, setAdding] = useState<"item" | "sub" | "tag" | "color" | null>(null);
 
@@ -81,7 +87,7 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
 
   const lists = store.live("task_lists").sort((a, b) => Number(b.isInbox) - Number(a.isInbox) || a.sortOrder - b.sortOrder);
   const sections = actions.sections(task.listId);
-  const day = dueDay(task);
+  const day = taskDay(task);
   const start = timeStart(task);
   const time = start != null && !task.isAllDay ? localTimeOf(start) : null;
   const length = durationMinutes(task);
@@ -95,9 +101,24 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
   const allTags = store.live("tags").filter((t) => !tags.includes(t.name));
   const overdue = !done && day != null && (task.isAllDay ? day < today : (task.dueAt ?? 0) < now);
 
-  const setDate = (d: string, t: number | null) => {
-    if (!d) return actions.setDue(task, null, null);
+  const setDate = (d: LocalDate, t: number | null) => {
+    const span = task.isAllDay && task.startAt != null && task.startAt < (task.dueAt ?? 0) ? task.dueAt! - task.startAt : 0;
     actions.setDue(task, t != null ? timedDue(d, t) : allDayDue(d), length);
+    // Days in a row stay as many days when their last one moves.
+    if (span && t == null) actions.update({ ...fresh(), startAt: allDayDue(d).at - span });
+  };
+  const clearDate = () => {
+    const undo = actions.setDue(task, null, null);
+    toast({ text: task.repeatRule ? "Срок и повтор убраны" : "Срок убран", undo });
+  };
+  // Another repeat than the nearest was clicked: the card says which, the task itself is the nearest one.
+  const clicked = occurrence && hasRepeats(task) && occurrence !== dueDay(task) ? occurrence : null;
+  const shown = clicked ? atOccurrence(task, clicked) : task;
+  const remove = (scope?: SeriesScope) => {
+    const undo = scope ? actions.deleteEvent(fresh(), clicked ?? dueDay(task)!, scope) : actions.delete(task);
+    if (parent && !parent.deleted) onOpen(parent);
+    else onClose();
+    toast({ text: scope === "ONE" ? "Повтор удалён" : scope === "FOLLOWING" ? "Повторы удалены" : parent ? "Подзадача удалена" : "Задача удалена", undo });
   };
   const setDuration = (minutes: number | null) => {
     if (task.dueAt == null || task.isAllDay) return;
@@ -111,13 +132,13 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
     } else actions.update({ ...task, repeatRule: rule });
   };
 
-  const when = formatDue(task, today);
+  const when = formatDue(shown, today);
   const listLabel = (l: { id: string; isInbox: number; name: string }) => (l.isInbox || l.id === INBOX_ID ? "Входящие" : l.name);
 
   return (
     <>
       <div className="card-head">
-        <Check done={done} wont={wont} priority={task.priority} onToggle={() => actions.setDone(task, !done)} />
+        <Check done={done} wont={wont} priority={task.priority} onToggle={() => toggleDone(task)} />
         <button className={`date-btn ${overdue ? "overdue" : ""} ${when ? "" : "empty"}`} aria-expanded={dateOpen} onClick={() => setDateOpen(!dateOpen)}>
           <Icon name="calendar" size={16} /><span>{when ?? "Срок"}</span>
         </button>
@@ -128,16 +149,14 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
         <button className="icon-btn" aria-label="Закрыть" onClick={onClose}><Icon name="close" size={18} /></button>
       </div>
       <div className="card-body">
+        {clicked && <div className="muted small">Будущий повтор. Галочка и правки — для ближайшего: {formatDue(task, today)?.toLowerCase()}</div>}
         {dateOpen && (
           <div className="card-section">
             <div className="prop">
-              <input className="field" type="date" style={{ width: "auto", color: overdue ? "var(--danger)" : undefined }} value={day ?? ""} aria-label="Дата"
-                onChange={(e) => setDate(e.target.value, time)} />
-              {day && (
-                <input className="field" type="time" style={{ width: "auto" }} value={time != null ? formatTime(time) : ""} aria-label="Время"
-                  onChange={(e) => setDate(day, parseTime(e.target.value))} />
-              )}
-              {day && <button className="btn ghost small" onClick={() => setDate("", null)}>Убрать</button>}
+              <DateField style={{ width: "auto", color: overdue ? "var(--danger)" : undefined }} value={day} label="Дата" onChange={(d) => setDate(d, time)} />
+              {day && <TimeField style={{ width: "auto" }} value={time} label="Время" onChange={(t) => setDate(day, t)} />}
+              {day && time != null && <button className="btn ghost small" title="Задача на весь день" onClick={() => setDate(day, null)}>Без времени</button>}
+              {day && <button className="btn ghost small" onClick={clearDate}>Убрать срок</button>}
             </div>
             {time != null && (
               <div className="prop">
@@ -182,7 +201,7 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
             <span>↑ {parent.title || "(без названия)"}</span>
           </button>
         )}
-        <input className="plain detail-title" value={title} placeholder="Название" onChange={(e) => setTitle(e.target.value)} onBlur={flushTitle} aria-label="Название" />
+        <TitleField value={title} onChange={setTitle} onBlur={flushTitle} />
         <textarea className="plain" rows={Math.max(2, Math.min(content.split("\n").length, 14))} value={content} placeholder="Описание"
           onChange={(e) => setContent(e.target.value)} onBlur={flushContent} aria-label="Описание" />
 
@@ -200,7 +219,7 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
 
         {subtasks.map((st) => (
           <div key={st.id} className="check-row" style={{ cursor: "pointer" }} onClick={() => onOpen(st)}>
-            <Check done={isDone(st)} priority={st.priority} onToggle={() => actions.setDone(st, !isDone(st))} />
+            <Check done={isDone(st)} priority={st.priority} onToggle={() => toggleDone(st)} />
             <span style={{ flex: 1, color: isDone(st) ? "var(--faint)" : undefined }}>{st.title}</span>
             <Icon name="right" size={14} color="var(--faint)" />
           </div>
@@ -227,6 +246,8 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
           </>
         )}
 
+        {askDelete && <ScopeAsk title="Удалить повторяющуюся задачу:" options={TASK_SCOPES} danger="ALL" onPick={remove} onCancel={() => setAskDelete(false)} />}
+
         <div className="prop card-adds">
           {([["item", "Пункт"], ["sub", "Подзадача"], ["tag", "Тег"], ["color", "Цвет"]] as ["item" | "sub" | "tag" | "color", string][]).map(([k, label]) => (
             <button key={k} className={`chip ${adding === k ? "on" : ""}`} onClick={() => setAdding(adding === k ? null : k)}>+ {label}</button>
@@ -247,19 +268,14 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
         <MenuButton label="Ещё" up items={[
           { label: "Добавить подзадачу", icon: "subtask", onClick: () => setAdding("sub") },
           wont
-            ? { label: "Вернуть в работу", icon: "restore", onClick: () => actions.setDone(task, false) }
-            : {
-              label: "Не буду делать", icon: "close", onClick: () => {
-                const undo = actions.setDone(task, true, "WONT_DO");
-                toast({ text: `«${task.title}»: не буду делать`, undo });
-              },
-            },
+            ? { label: "Вернуть в работу", icon: "restore", onClick: () => toggleDone(task) }
+            : { label: "Не буду делать", icon: "close", onClick: () => (done ? undefined : toggleDone(task, "WONT_DO")) },
           { label: "Теги", icon: "tag", onClick: () => setAdding("tag") },
           { label: "Начать фокус", icon: "focus", onClick: () => onFocus(task) },
           {
             group: true, label: "Дублировать", icon: "copy", onClick: () => {
-              const copy = actions.duplicate(fresh());
-              toast({ text: `Копия: «${copy.title}»` });
+              const copy = actions.duplicate(fresh(), clicked ?? dueDay(task) ?? undefined);
+              toast({ text: `Копия: «${copy.title}»${task.repeatRule ? ", без повтора" : ""}`, undo: () => actions.uncreate(copy.id) });
               onOpen(copy);
             },
           },
@@ -268,7 +284,11 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
               void copyTaskLink(task.id).then((ok) => toast({ text: ok ? "Ссылка на задачу скопирована" : "Браузер не дал скопировать ссылку" }));
             },
           },
-          { label: "Сделать событием", icon: "event", onClick: () => actions.update(asEvent(task)) },
+          { label: "Сделать событием", icon: "event", onClick: () => {
+              const undo = actions.update(asEvent(fresh()));
+              toast({ text: task.dueAt == null ? "Событие сегодня, поправьте время" : "Теперь это событие", undo });
+            },
+          },
           {
             label: task.displayMode === "COUNTDOWN" ? "Обычная задача (без отсчёта)" : "Событие с отсчётом", icon: "hourglass",
             onClick: () => actions.update({ ...task, displayMode: task.displayMode === "COUNTDOWN" ? "NORMAL" : "COUNTDOWN" }),
@@ -281,11 +301,7 @@ export function TaskDetail({ task, onClose, onOpen, onFocus }: {
             }),
           },
           {
-            group: true, label: "Удалить", icon: "trash", danger: true, onClick: () => {
-              actions.delete(task);
-              onClose();
-              toast({ text: "Задача удалена", undo: () => actions.restore({ ...task, deleted: 1, updatedAt: Date.now() - 1000 }) });
-            },
+            group: true, label: "Удалить", icon: "trash", danger: true, onClick: () => (hasRepeats(task) ? setAskDelete(true) : remove()),
           },
         ]} />
       </div>
@@ -305,11 +321,11 @@ function ChecklistText({ value, done, onSave }: { value: string; done: boolean; 
 
 /**
  * A task turned into an event (TaskDetailViewModel.setEvent): a task with a time but no start
- * becomes an hour from that time; one without a date, an hour from 9:00 today.
+ * becomes an hour from that time; one without a date, the next whole hour of today.
  */
 export function asEvent(t: Task): Task {
   if (t.dueAt == null) {
-    const s = timedDue(todayDate(), 9 * 60);
+    const s = timedDue(todayDate(), Math.min(Math.ceil((nowMinute() + 1) / 60), 23) * 60);
     return { ...t, isEvent: 1, startAt: s.at, dueAt: s.at + 3_600_000, isAllDay: 0, timeZone: s.timeZone };
   }
   if (t.startAt == null && !t.isAllDay) return { ...t, isEvent: 1, startAt: t.dueAt, dueAt: t.dueAt + 3_600_000 };

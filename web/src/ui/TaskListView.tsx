@@ -2,12 +2,12 @@ import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { formatTime } from "../core/date";
 import { QuickAddParser } from "../core/quickAdd";
 import { describe } from "../core/repeatText";
-import { cssColor, INBOX_ID, type Task } from "../data/model";
+import { cssColor, type Task } from "../data/model";
 import type { Store } from "../data/store";
-import { dueDay, nowMinute } from "../domain/dates";
-import { type FilterKey, type TaskGroup, type TaskSort, SORTS, groupTasks, isDone, isOverdue, matches } from "../domain/tasks";
+import { nowMinute } from "../domain/dates";
+import { type FilterKey, type TaskGroup, type TaskSort, SORTS, groupTasks, isDone, isOverdue, listRows, matches, taskDay } from "../domain/tasks";
 import { Check, Empty, MenuButton } from "./common";
-import { useData, useLocal, useNow, useToday } from "./context";
+import { useData, useDone, useLocal, useNow, useToday } from "./context";
 import { PRIORITY_NAMES, daysLeft, formatDay, formatDue } from "./format";
 import { Icon } from "./icons";
 import { filterTitle } from "./Sidebar";
@@ -30,18 +30,13 @@ export function TaskListView({ filter, selected, onOpen, onMenu }: {
   const listOrder = useMemo(() => new Map(lists.sort((a, b) => a.sortOrder - b.sortOrder).map((l, i) => [l.id, l.isInbox ? -1 : i])), [store.version]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const groups = useMemo(() => {
-    const listIds = new Set([INBOX_ID, ...lists.map((l) => l.id)]);
     const tagLinks = new Map<string, Set<string>>();
     for (const l of store.live("task_tags")) tagLinks.set(l.taskId, (tagLinks.get(l.taskId) ?? new Set()).add(l.tagId));
-    const tasks = store.live("tasks").filter((t) => !t.parentId && listIds.has(t.listId) && matches(filter, t, tagLinks.get(t.id) ?? new Set(), today));
+    const tasks = listRows(filter, store.live("tasks"), lists).filter((t) => matches(filter, t, tagLinks.get(t.id) ?? new Set(), today));
     return groupTasks(filter, tasks, now, today, sort, listOrder);
   }, [store.version, filter, today, now, sort]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const toggle = useStable((t: Task) => {
-    const done = !isDone(t);
-    const undo = actions.setDone(t, done);
-    if (done) toast({ text: `«${t.title}» выполнена`, undo });
-  });
+  const toggle = useStable(useDone());
   const open = useStable(onOpen);
   const [shown, setShown] = useState<Record<string, number>>({});
 
@@ -79,8 +74,8 @@ export function TaskListView({ filter, selected, onOpen, onMenu }: {
           const isCollapsed = collapsed.includes(g.key);
           return (
             <section key={g.key}>
-              <button className="group-head" onClick={() => setCollapsed(isCollapsed ? collapsed.filter((k) => k !== g.key) : [...collapsed, g.key])}>
-                <Icon name={isCollapsed ? "right" : "left"} size={16} />
+              <button className="group-head" aria-expanded={!isCollapsed} onClick={() => setCollapsed(isCollapsed ? collapsed.filter((k) => k !== g.key) : [...collapsed, g.key])}>
+                <Icon name={isCollapsed ? "right" : "down"} size={16} />
                 {groupTitle(g)} <span className="count">{g.tasks.length}</span>
               </button>
               {!isCollapsed && g.tasks.slice(0, shown[g.key] ?? PAGE_ROWS).map((t) => (
@@ -111,6 +106,8 @@ export interface RowProps {
   listName: string | null;
   checklist: string | null;
   subtasks: string | null;
+  /** The task this one is a part of, when it stands in a list on its own. */
+  parent: string | null;
   /** Tag names, one per line. */
   tags: string;
   countdown?: string | null;
@@ -127,7 +124,8 @@ export function rowProps(store: Store, t: Task, today: string, now: number, show
   const checklist = store.index("checklist_items", "taskId").get(t.id) ?? [];
   const subtasks = store.index("tasks", "parentId").get(t.id) ?? [];
   const tags = (store.index("task_tags", "taskId").get(t.id) ?? []).map((l) => store.get("tags", l.tagId)).filter((x) => x && !x.deleted).map((x) => x!.name);
-  const day = countdown ? dueDay(t) : null;
+  const day = countdown ? taskDay(t) : null;
+  const parent = t.parentId ? store.get("tasks", t.parentId) : undefined;
   return {
     task: t,
     due: formatDue(t, today),
@@ -136,19 +134,20 @@ export function rowProps(store: Store, t: Task, today: string, now: number, show
     listName: showList && list && !list.isInbox ? list.name : null,
     checklist: checklist.length ? `${checklist.filter((c) => c.checked).length}/${checklist.length}` : null,
     subtasks: subtasks.length ? `${subtasks.filter(isDone).length}/${subtasks.length}` : null,
+    parent: parent?.title ?? null,
     tags: tags.join(NL),
     countdown: day ? daysLeft(day, today) : countdown ? "" : null,
   };
 }
 
-export const TaskRow = memo(function TaskRow({ task: t, due, overdue, color, listName, checklist, subtasks, tags, countdown, selected, onOpen, onToggle }: RowProps) {
+export const TaskRow = memo(function TaskRow({ task: t, due, overdue, color, listName, checklist, subtasks, parent, tags, countdown, selected, onOpen, onToggle }: RowProps) {
   const done = isDone(t);
   return (
-    <div className={`task-row ${done ? "done" : ""} ${selected ? "selected" : ""}`} onClick={() => onOpen(t)} role="button" tabIndex={0}
+    <div className={`task-row ${tags || listName || due || checklist || subtasks || countdown ? "more" : ""} ${done ? "done" : ""} ${selected ? "selected" : ""}`} onClick={() => onOpen(t)} role="button" tabIndex={0}
       onKeyDown={(e) => e.key === "Enter" && onOpen(t)}>
       {color && <span className="bar" style={{ background: color }} />}
       {countdown != null ? <Icon name="hourglass" size={18} color="var(--primary)" /> : <Check done={done} wont={t.status === "WONT_DO"} priority={t.priority} onToggle={() => onToggle(t)} />}
-      <span className="title">{t.title || "(без названия)"}</span>
+      <span className="title" title={t.title}>{parent != null && "↳ "}{t.title || "(без названия)"}{parent && <span className="muted small"> · {parent}</span>}</span>
       <span className="meta">
         {tags && tags.split(NL).map((tag) => <span key={tag} className="chip">#{tag}</span>)}
         {checklist && <span>☑ {checklist}</span>}
@@ -177,7 +176,10 @@ function QuickAdd({ filter, onAdded }: { filter: FilterKey; onAdded: (t: Task) =
   const { actions } = useData();
   const today = useToday();
   const [text, setText] = useState("");
-  const parsed = useMemo(() => (text.trim() ? new QuickAddParser(today, nowMinute()).parse(text) : null), [text, today]);
+  const parsed = useMemo(() => (text.trim() ? new QuickAddParser(today, nowMinute()).parse(text, true) : null), [text, today]);
+  const until = parsed?.time == null ? null : parsed.endTime ?? (parsed.durationMinutes ? (parsed.time + parsed.durationMinutes) % 1440 : null);
+  const parsedTimes = parsed?.time == null ? "" : `, ${formatTime(parsed.time)}${until != null ? `–${formatTime(until)}` : ""}`;
+  const target = parsed?.listName ? actions.listNamed(parsed.listName) : undefined;
   const add = () => {
     const t = actions.quickAdd(text, filter);
     if (t) {
@@ -196,10 +198,11 @@ function QuickAdd({ filter, onAdded }: { filter: FilterKey; onAdded: (t: Task) =
       </div>
       {parsed && (parsed.date || parsed.priority != null || parsed.tags.length || parsed.repeat || parsed.listName) && (
         <div className="quick-hints">
-          {parsed.date && <span className="chip on">📅 {formatDay(parsed.date, today)}{parsed.time != null ? `, ${formatTime(parsed.time)}` : ""}</span>}
+          {parsed.date && <span className="chip on">📅 {formatDay(parsed.date, today)}{parsed.endDate ? ` – ${formatDay(parsed.endDate, today)}` : ""}{parsedTimes}</span>}
           {parsed.repeat && <span className="chip on">🔁 {describe(parsed.repeat)}</span>}
           {parsed.priority != null && <span className="chip on">⚑ {PRIORITY_NAMES[parsed.priority]}</span>}
-          {parsed.listName && <span className="chip on">≡ {parsed.listName}</span>}
+          {parsed.listName && (target ? <span className="chip on">≡ {target.isInbox ? "Входящие" : target.name}</span>
+            : <span className="chip warn">Списка «{parsed.listName}» нет: останется в названии</span>)}
           {parsed.tags.map((tag) => <span key={tag} className="chip on">#{tag}</span>)}
         </div>
       )}

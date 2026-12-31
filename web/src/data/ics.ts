@@ -1,8 +1,9 @@
 import { DateTime } from "luxon";
-import { type LocalDate, plusDays } from "../core/date";
+import { type LocalDate, daysBetween, plusDays } from "../core/date";
 import { parseRule, toRRule } from "../core/repeatRule";
-import { allDayDue, dueDay, localDateOf, zone as deviceZone } from "../domain/dates";
-import { isCountdown, isDone, skippedDays } from "../domain/tasks";
+import { allDayDue, dueDay, epochAt, localDateOf, localTimeOf, zone as deviceZone } from "../domain/dates";
+import { movedRule } from "../domain/series";
+import { isCountdown, isDone, skippedDays, toExDates } from "../domain/tasks";
 import { type Task, blank } from "./model";
 
 /**
@@ -71,7 +72,11 @@ function parseLine(line: string): Prop | null {
   return { name: head[0].toUpperCase(), params, value: line.slice(colon + 1) };
 }
 
-const unescape = (s: string) => s.replace(/\\[nN]/g, "\n").replace(/\\,/g, ",").replace(/\\;/g, ";").replace(/\\\\/g, "\\");
+/** One pass over the pairs, so the "n" of "C:\\new" (written with two backslashes) is not a line break. */
+const unescape = (s: string) => s.replace(/\\([nN,;\\])/g, (_, c: string) => (c === "n" || c === "N" ? "\n" : c));
+
+/** Our own files name an entry by its id. */
+const OWN_UID = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})@tiktak$/i;
 
 interface When { at: number; allDay: boolean; date: LocalDate }
 
@@ -107,18 +112,28 @@ function toItem(props: Prop[], alarms: number[], event: boolean, zone: string): 
   const uid = one("UID")?.value ?? crypto.randomUUID();
   const title = (one("SUMMARY") ? unescape(one("SUMMARY")!.value).trim() : "") || "(Без названия)";
   // The same id as the app gives this UID, so a file imported on both stays one entry.
-  const id = nameUuid(`ics:${uid}`);
+  const id = OWN_UID.exec(uid.trim())?.[1].toLowerCase() ?? nameUuid(`ics:${uid}`);
   const parsedRule = parseRule(one("RRULE")?.value);
-  const repeatRule = parsedRule ? toRRule(parsedRule) : null;
+  // Files count a series by the days it starts on, Tik Tak by the days it ends on.
+  const rrule = parsedRule ? toRRule(parsedRule) : null;
+  const series = (first: LocalDate, last: LocalDate) => ({
+    repeatRule: movedRule(rrule, daysBetween(first, last), last),
+    exDates: toExDates(props.filter((p) => p.name === "EXDATE")
+      .flatMap((p) => p.value.split(",").map((v) => parseWhen({ name: "EXDATE", params: p.params, value: v }, zone)?.date).filter((d): d is string => !!d))
+      .map((d) => plusDays(d, daysBetween(first, last)))),
+  });
   const content = one("DESCRIPTION") ? unescape(one("DESCRIPTION")!.value) : "";
   const location = one("LOCATION") ? unescape(one("LOCATION")!.value).trim() || null : null;
   if (!event) {
     const dueProp = one("DUE") ?? one("DTSTART");
     const due = dueProp ? parseWhen(dueProp, zone) : null;
     const done = one("STATUS")?.value === "COMPLETED";
+    const begin = one("DUE") && one("DTSTART") ? parseWhen(one("DTSTART")!, zone) : null;
+    const from = begin && due && begin.at < due.at ? begin : null;
     return {
       task: blank.task({
-        id, title, content, dueAt: due?.at ?? null, isAllDay: due?.allDay ? 1 : 0, timeZone: zone, repeatRule,
+        id, title, content, startAt: from?.at ?? null, dueAt: due?.at ?? null, isAllDay: due?.allDay ? 1 : 0, timeZone: zone,
+        ...(due ? series(from?.date ?? due.date, due.date) : { repeatRule: rrule }),
         status: done ? "DONE" : "OPEN", completedAt: done ? Date.now() : null,
       }),
       reminders: alarms,
@@ -139,8 +154,6 @@ function toItem(props: Prop[], alarms: number[], event: boolean, zone: string): 
     else if (start.allDay) end = { at: allDayDue(plusDays(start.date, 1), zone).at, allDay: true, date: plusDays(start.date, 1) };
     else end = start;
   }
-  const exDates = props.filter((p) => p.name === "EXDATE").flatMap((p) =>
-    p.value.split(",").map((v) => parseWhen({ name: "EXDATE", params: p.params, value: v }, zone)?.date).filter((d): d is string => !!d));
   let task: Task;
   if (start.allDay) {
     // The end of an all-day event is the day after its last day.
@@ -150,8 +163,34 @@ function toItem(props: Prop[], alarms: number[], event: boolean, zone: string): 
   } else {
     task = blank.task({ id, title, isEvent: 1, startAt: start.at, dueAt: Math.max(end.at, start.at), timeZone: zone });
   }
-  const ex = [...new Set(exDates)].sort().join(",");
-  return { task: { ...task, content, location, repeatRule, exDates: ex || null }, reminders: alarms };
+  return { task: { ...task, content, location, ...series(start.date, dueDay(task, zone) ?? start.date) }, reminders: alarms };
+}
+
+/**
+ * [existing] with what the file changed in it. A file can't say everything (its list, colour,
+ * priority...) and says some things roughly (an event with no length is written as half an hour), so
+ * what reads the same as [existing] itself would after a trip through a file stays as it is.
+ * The very same object comes back when the file changes nothing.
+ */
+export function importedOver(existing: Task, read: Task, zone: string = deviceZone()): Task {
+  const own = existing.dueAt == null ? undefined : parseIcs(writeIcs([{ task: existing, reminders: [] }], zone), zone)[0]?.task;
+  const differs = (names: (keyof Task)[]) => !own || names.some((n) => (own[n] ?? null) !== (read[n] ?? null));
+  const changes: Partial<Task> = {};
+  if (differs(["title"])) changes.title = read.title;
+  if (differs(["content"])) changes.content = read.content;
+  if (differs(["location"])) changes.location = read.location;
+  if (differs(["startAt", "dueAt", "isAllDay"])) {
+    // A moment (a countdown, an event with no length) was written as half an hour: it stays a moment.
+    const moment = !read.isAllDay && (existing.startAt == null || existing.startAt === existing.dueAt) && read.startAt != null && read.dueAt === read.startAt + 30 * 60_000;
+    Object.assign(changes, { startAt: moment && existing.startAt == null ? null : read.startAt, dueAt: moment ? read.startAt : read.dueAt, isAllDay: read.isAllDay, timeZone: read.timeZone, startZone: null, endZone: null });
+  }
+  if (differs(["repeatRule"])) changes.repeatRule = read.repeatRule;
+  if (differs(["exDates"])) changes.exDates = read.exDates;
+  if (!existing.isEvent && !read.isEvent && (read.status === "OPEN") !== (existing.status === "OPEN")) {
+    Object.assign(changes, { status: read.status, completedAt: read.completedAt });
+  }
+  if (existing.deleted) changes.deleted = 0;
+  return Object.keys(changes).length ? { ...existing, ...changes } : existing;
 }
 
 // --- Writing ---
@@ -199,18 +238,19 @@ export function writeIcs(items: IcsItem[], zone: string = deviceZone()): string 
         line(`DTEND:${utc(due > start ? due : start + 30 * 60_000)}`);
       }
     } else {
+      if (start < due) line(t.isAllDay ? `DTSTART;VALUE=DATE:${basic(localDateOf(start, zone))}` : `DTSTART:${utc(start)}`);
       line(t.isAllDay ? `DUE;VALUE=DATE:${basic(dueDay(t, zone) ?? localDateOf(Date.now(), zone))}` : `DUE:${utc(due)}`);
       line("STATUS:" + (isDone(t) ? "COMPLETED" : "NEEDS-ACTION"));
     }
-    if (t.repeatRule) line(`RRULE:${t.repeatRule}`);
-    const skipped = [...skippedDays(t)].sort();
+    // Tik Tak counts a series by the days it ends on, files by the days it starts on.
+    const first = localDateOf(start, zone);
+    const lead = daysBetween(first, dueDay(t, zone) ?? first);
+    const rule = movedRule(t.repeatRule, -lead, first);
+    if (rule) line(`RRULE:${rule}`);
+    const skipped = [...skippedDays(t)].sort().map((d) => plusDays(d, -lead));
     if (skipped.length) {
       if (t.isAllDay) line("EXDATE;VALUE=DATE:" + skipped.map(basic).join(","));
-      else {
-        const time = DateTime.fromMillis(start, { zone });
-        const lead = Math.round((Date.parse(dueDay(t, zone) ?? "") - Date.parse(localDateOf(start, zone))) / 86_400_000) || 0;
-        line("EXDATE:" + skipped.map((d) => utc(DateTime.fromISO(plusDays(d, -lead), { zone }).set({ hour: time.hour, minute: time.minute }).toMillis())).join(","));
-      }
+      else line("EXDATE:" + skipped.map((d) => utc(epochAt(d, localTimeOf(start, zone), zone))).join(","));
     }
     if (t.location) line(`LOCATION:${escape(t.location)}`);
     if (t.content.trim()) line(`DESCRIPTION:${escape(t.content)}`);

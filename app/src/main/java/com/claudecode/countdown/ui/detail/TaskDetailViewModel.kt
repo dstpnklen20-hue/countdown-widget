@@ -13,7 +13,12 @@ import com.claudecode.countdown.data.db.RepeatFrom
 import com.claudecode.countdown.data.db.Reminder
 import com.claudecode.countdown.domain.Due
 import com.claudecode.countdown.domain.allDayDue
+import com.claudecode.countdown.domain.dueDay
 import com.claudecode.countdown.domain.durationMinutes
+import com.claudecode.countdown.domain.localDateOf
+import com.claudecode.countdown.domain.movedRule
+import com.claudecode.countdown.domain.skippedDays
+import com.claudecode.countdown.domain.toExDates
 import com.claudecode.countdown.domain.today
 import com.claudecode.countdown.ui.EventTime
 import com.claudecode.countdown.ui.UndoBus
@@ -25,6 +30,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import com.claudecode.tiktak.core.RepeatRule
+import java.time.temporal.ChronoUnit
 
 class TaskDetailViewModel(
     private val taskId: String,
@@ -98,15 +105,32 @@ class TaskDetailViewModel(
         repo.get(taskId)?.let { repo.setDone(it, !it.isDone) }
     }
 
-    /** A new date and time; a task that lasts a while starts then and keeps its length. */
+    /**
+     * A new date and time; a task that lasts a while starts then and keeps its length. Without a date
+     * there is nothing to repeat from: the repeat goes too. "Every Monday" put on a Wednesday goes on on
+     * Wednesdays; a rule with several weekdays stays as it is. Port: setDue in web/src/data/actions.ts.
+     */
     fun setDue(due: Due?) = viewModelScope.launch {
         mutateNow {
             val length = it.durationMinutes
-            if (due != null && !due.isAllDay && length != null) {
+            val next = if (due != null && !due.isAllDay && length != null) {
                 it.copy(startAt = due.at, dueAt = due.at + length * 60_000L, isAllDay = false, timeZone = due.timeZone)
             } else {
                 // A start left from before (an event made a task) would stretch the task over days.
                 it.copy(startAt = null, dueAt = due?.at, isAllDay = due?.isAllDay ?: false, timeZone = due?.timeZone)
+            }
+            val from = it.dueDay()
+            val to = next.dueDay()
+            when {
+                due == null -> next.copy(repeatRule = null, exDates = null)
+                next.repeatRule == null || from == null || to == null -> next
+                else -> {
+                    // The rule counts the days a task ends on: a night shift moved to the daytime keeps its weekdays.
+                    val several = (RepeatRule.parse(next.repeatRule)?.byDay?.size ?: 0) > 1
+                    val starts = ChronoUnit.DAYS.between(localDateOf(it.startAt ?: it.dueAt!!), localDateOf(next.startAt ?: next.dueAt!!))
+                    val days = ChronoUnit.DAYS.between(from, to) - if (several) starts else 0
+                    if (days == 0L) next else next.copy(repeatRule = movedRule(next.repeatRule, days, to), exDates = it.skippedDays().map { d -> d.plusDays(days) }.toSet().toExDates())
+                }
             }
         }
         // Like TickTick: giving a task a time switches on an "at time" reminder by default.

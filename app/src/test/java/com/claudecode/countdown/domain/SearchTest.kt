@@ -31,4 +31,13 @@ class SearchTest {
     fun blankQueryFindsNothing() {
         assertTrue(titles("  ").isEmpty())
     }
+
+    @Test
+    fun yoIsYeAndTagsAndChecklistsCount() {
+        val list = listOf(Task(title = "Ёлка"), Task(title = "Поездка"))
+        fun find(q: String) = searchTasks(list, q) { if (it.title == "Поездка") "#отпуск\nПаспорт" else "" }.map { it.title }
+        assertEquals(listOf("Ёлка"), find("елка"))
+        assertEquals(listOf("Поездка"), find("#отпуск"))
+        assertEquals(listOf("Поездка"), find("паспорт"))
+    }
 }

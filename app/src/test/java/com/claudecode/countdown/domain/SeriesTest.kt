@@ -178,4 +178,39 @@ class SeriesTest {
         val following = days(editSeries(master, next, master.at(next.plusDays(2), 9, 10), SeriesScope.FOLLOWING, now = 1).save, monday.plusWeeks(4))
         assertEquals(setOf(monday, LocalDate.of(2026, 10, 14), LocalDate.of(2026, 10, 28)), following.keys)
     }
+
+    @Test
+    fun aDailySeriesBegunYearsAgoStillGoesOnWithItsSkippedDays() {
+        val master = daily().at(monday.minusDays(1500), 9, 10).copy(exDates = monday.plusDays(1).toString())
+        val shown = days(listOf(master))
+        assertEquals(6, shown.size)
+        assertTrue(monday.plusDays(1) !in shown)
+    }
+
+    @Test
+    fun theLastThursdayMovedToTheNextDayGoesOnOnFridays() {
+        val thursday = LocalDate.of(2026, 10, 29)
+        val master = daily("FREQ=MONTHLY;BYDAY=-1TH").at(thursday, 12, 13)
+        val saved = editSeries(master, thursday, master.shifted(thursday, 1440, 1440), SeriesScope.ALL, now = 1).save.single()
+        assertEquals("FREQ=MONTHLY;BYDAY=-1FR", saved.repeatRule)
+    }
+
+    @Test
+    fun deletingTheNearestRepeatOfATaskGoesOnToTheNextOne() {
+        val change = deleteFromSeries(daily().copy(isEvent = false), monday, SeriesScope.ONE)
+        assertEquals(listOf(monday.plusDays(1)), change.save.map { it.dueDay() })
+        assertTrue(change.delete.isEmpty())
+    }
+
+    @Test
+    fun weekdaysAreThoseOfTheZoneTheSeriesWasMadeIn() {
+        // Every weekday at 9:00 in Baku is Sunday to Thursday, 21:00 or 22:00, in Los Angeles.
+        val baku = ZoneId.of("Asia/Baku")
+        val event = Task(
+            title = "Созвон", isEvent = true, repeatRule = "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", timeZone = baku.id,
+            startAt = timedDue(monday, LocalTime.of(9, 0), baku).at, dueAt = timedDue(monday, LocalTime.of(10, 0), baku).at,
+        )
+        val shown = calendarEntries(listOf(event), monday.minusDays(1), monday.plusDays(5), zone = ZoneId.of("America/Los_Angeles")).keys
+        assertEquals((-1L..3L).map { monday.plusDays(it) }.toSet(), shown)
+    }
 }

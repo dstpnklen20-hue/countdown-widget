@@ -1,7 +1,8 @@
 import { type LocalDate, plusDays, toEpochDay } from "../core/date";
 import { advanced, nextAfter, parseRule, toRRule } from "../core/repeatRule";
 import { describe } from "../core/repeatText";
-import { INBOX_ID, type Task } from "../data/model";
+import { INBOX_ID, type Task, type TaskList } from "../data/model";
+import { calendarRows } from "./calendar";
 import { dueDay, epochAt, localDateOf, localTimeOf, todayDate, zone } from "./dates";
 
 /** Ports of domain/SmartLists.kt, Repeats.kt and parts of Timeline.kt. */
@@ -24,9 +25,42 @@ export const SMART: { key: FilterKey; label: string; icon: string }[] = [
   { key: "wontdo", label: "Не буду делать", icon: "close" },
 ];
 
+const homed = new WeakMap<Task, Task>();
+
+/**
+ * Tasks whose list is gone (deleted on another device while they were added or edited here) show in
+ * the Inbox instead of nowhere; an edit then really moves them there. TaskRepository.kt has the same.
+ */
+export function withHome(tasks: Task[], lists: TaskList[]): Task[] {
+  const ids = new Set(lists.map((l) => l.id));
+  return tasks.map((t) => {
+    if (t.listId === INBOX_ID || ids.has(t.listId)) return t;
+    let home = homed.get(t);
+    if (!home) homed.set(t, home = { ...t, listId: INBOX_ID, sectionId: null });
+    return home;
+  });
+}
+
+/**
+ * The tasks a list chooses from: the top ones and, where tasks are chosen by their day, also
+ * subtasks with a date of their own (as in the calendar). TasksViewModel.kt has the same.
+ */
+export function listRows(filter: FilterKey, tasks: Task[], lists: TaskList[]): Task[] {
+  const dated = filter === "today" || filter === "tomorrow" || filter === "week";
+  return withHome(dated ? calendarRows(tasks) : tasks.filter((t) => !t.parentId), lists);
+}
+
+/**
+ * The day the task belongs to in the lists: the day it starts, for one that runs past midnight
+ * (23:00–01:00 is tonight's, not tomorrow's); else its due day. SmartLists.kt has the same.
+ */
+export function taskDay(t: Task): LocalDate | null {
+  return durationMinutes(t) != null ? localDateOf(t.startAt!) : dueDay(t);
+}
+
 export function isOverdue(t: Task, now: number, today: LocalDate): boolean {
   if (isDone(t)) return false;
-  const day = dueDay(t);
+  const day = taskDay(t);
   if (day == null) return false;
   return t.isAllDay ? day < today : (t.dueAt ?? Infinity) < now && day <= today;
 }
@@ -36,7 +70,7 @@ export function matches(filter: FilterKey, t: Task, tagIds: Set<string>, today: 
   if (isCountdown(t)) return filter === "countdowns";
   // Events (sleep, lunch) only take time in the calendar; there is nothing to do about them.
   if (t.isEvent) return false;
-  const day = dueDay(t);
+  const day = taskDay(t);
   switch (filter) {
     case "inbox": return t.listId === INBOX_ID;
     case "all": return true;
@@ -138,11 +172,12 @@ function groupByDate(open: Task[], now: number, today: LocalDate): TaskGroup[] {
   const order: GroupKind[] = ["OVERDUE", "TODAY", "TOMORROW", "DAY", "LATER", "NO_DATE"];
   const buckets = new Map<string, { kind: GroupKind; date: LocalDate | null; tasks: Task[] }>();
   for (const t of [...open].sort(taskOrder)) {
-    const day = dueDay(t);
+    const day = taskDay(t);
     let kind: GroupKind, date: LocalDate | null = null;
     if (day == null) kind = "NO_DATE";
-    else if (isOverdue(t, now, today) || day < today) kind = "OVERDUE";
-    else if (day === today) { kind = "TODAY"; date = day; }
+    else if (isOverdue(t, now, today) || dueDay(t)! < today) kind = "OVERDUE";
+    // Begun last night and still going: today's.
+    else if (day <= today) { kind = "TODAY"; date = today; }
     else if (day === plusDays(today, 1)) { kind = "TOMORROW"; date = day; }
     else if (day < plusDays(today, 7)) { kind = "DAY"; date = day; }
     else kind = "LATER";
@@ -206,6 +241,13 @@ export function nextOccurrence(t: Task, completedAt: number, catchUp = true): Ta
     ...t, dueAt: nextDue, startAt: t.startAt != null ? t.startAt + shift : null, repeatRule: toRRule(r),
     exDates: toExDates([...skipped].filter((d) => d > last)),
   };
+}
+
+/** The moment [at] of the task that many days later, at the same time of day in the task's zone. */
+export function daysLater(t: Task, at: number | null, days: number): number | null {
+  if (at == null) return null;
+  const z = taskZone(t);
+  return epochAt(plusDays(localDateOf(at, z), days), localTimeOf(at, z), z);
 }
 
 export function repeatDescription(t: Task): string | null {

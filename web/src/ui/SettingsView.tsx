@@ -15,10 +15,17 @@ export function applyTheme(theme?: Theme) {
   else document.documentElement.dataset.theme = t;
 }
 
-export function SettingsView({ onLogout }: { onLogout: () => void }) {
+export function SettingsView({ onLogout }: { onLogout: () => Promise<void> }) {
   const { store } = useData();
   const [theme, setTheme] = useLocal<Theme>("theme", "system");
   const s = useSyncStatus();
+  const [leaving, setLeaving] = useState(false);
+  const leave = async () => {
+    if (!confirm("Выйти из аккаунта на этом компьютере?")) return;
+    setLeaving(true);
+    await onLogout();
+    setLeaving(false);
+  };
   const stateText = {
     loading: "Загрузка…", idle: "Всё синхронизировано", syncing: "Синхронизация…", offline: "Нет связи — изменения сохранены в браузере", error: "Ошибка синхронизации",
   }[s.state];
@@ -30,7 +37,7 @@ export function SettingsView({ onLogout }: { onLogout: () => void }) {
         <div className="prop">
           <span>{store.userEmail}</span>
           <div className="spacer" />
-          <button className="btn" onClick={() => confirm("Выйти из аккаунта на этом компьютере?") && onLogout()}>Выйти</button>
+          <button className="btn" disabled={leaving} onClick={() => void leave()}>{leaving ? "Выхожу…" : "Выйти"}</button>
         </div>
 
         <div className="section-title">Синхронизация</div>

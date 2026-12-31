@@ -23,7 +23,10 @@ data class CalendarQuery(
     val period: SearchPeriod = SearchPeriod.ANY,
 )
 
-private fun words(s: String) = s.lowercase().split(' ', '\t', '\n', ',').filter { it.isNotBlank() }
+/** Lower case, and "ё" as "е": people type either. */
+private fun plain(s: String) = s.lowercase().replace('ё', 'е')
+
+private fun words(s: String) = plain(s).split(' ', '\t', '\n', ',').filter { it.isNotBlank() }
 
 /** Dated entries matching [q], in date order (dateless tasks last). */
 fun searchCalendar(tasks: List<Task>, q: CalendarQuery, today: LocalDate, zone: ZoneId = ZoneId.systemDefault()): List<Task> {
@@ -31,7 +34,7 @@ fun searchCalendar(tasks: List<Task>, q: CalendarQuery, today: LocalDate, zone: 
     val not = words(q.without)
     if (want.isEmpty()) return emptyList()
     return tasks.filter { t ->
-        val text = listOf(t.title, t.content, t.location.orEmpty()).joinToString("\n").lowercase()
+        val text = plain(listOf(t.title, t.content, t.location.orEmpty()).joinToString("\n"))
         val event = t.isEvent || t.displayMode == DisplayMode.COUNTDOWN
         val day = t.dueDay(zone)
         want.all { it in text } && not.none { it in text } &&
@@ -54,17 +57,18 @@ fun searchCalendar(tasks: List<Task>, q: CalendarQuery, today: LocalDate, zone: 
 
 /**
  * Tasks whose title or notes contain every word of [query], ignoring case. Title matches come
- * before notes-only matches, open tasks before completed ones.
+ * before notes-only matches, open tasks before completed ones. [extra] is what else a task is
+ * found by: its tags (with "#") and checklist.
  */
-fun searchTasks(tasks: List<Task>, query: String): List<Task> {
-    val words = query.lowercase().split(' ', '\t', '\n').filter { it.isNotBlank() }
+fun searchTasks(tasks: List<Task>, query: String, extra: (Task) -> String = { "" }): List<Task> {
+    val words = words(query)
     if (words.isEmpty()) return emptyList()
     return tasks
         .filter { t ->
-            val text = (t.title + "\n" + t.content).lowercase()
+            val text = plain(listOf(t.title, t.content, t.location.orEmpty(), extra(t)).joinToString("\n"))
             words.all { it in text }
         }
         .sortedWith(
-            compareBy<Task>({ it.isDone }, { t -> !words.all { it in t.title.lowercase() } }, { -it.updatedAt })
+            compareBy<Task>({ it.isDone }, { t -> !words.all { it in plain(t.title) } }, { -it.updatedAt })
         )
 }

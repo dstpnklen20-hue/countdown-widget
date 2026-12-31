@@ -169,4 +169,91 @@ class QuickAddParserTest {
         assertEquals("купить хлеб", r.title)
         assertEquals(listOf("дом", "магазин"), r.tags)
     }
+
+    @Test
+    fun amountsAndPlacesAreNotDatesOrTimes() {
+        val milk = p("1.5 литра молока")
+        assertEquals("1.5 литра молока", milk.title)
+        assertNull(milk.date)
+        val door = p("Проверить в 2 подъезде домофон")
+        assertEquals("Проверить в 2 подъезде домофон", door.title)
+        assertNull(door.time)
+        assertEquals(LocalDate.of(2026, 12, 1), p("отчёт 1.12").date)
+        assertEquals(LocalDate.of(2027, 5, 1), p("к 1.5 отчёт").date)
+    }
+
+    @Test
+    fun aTimeBeforeAPlaceKeepsItsMinutes() {
+        val flat = p("завтра в 12:30 квартиру показать")
+        assertEquals("квартиру показать", flat.title)
+        assertEquals(LocalTime.of(12, 30), flat.time)
+        assertEquals(LocalTime.of(10, 0), p("завтра в 10 комнату убрать").time)
+        assertNull(p("собрание в 5 школе").time)
+        assertEquals("Отвести сына в 3 группу", p("Отвести сына в 3 группу").title)
+    }
+
+    @Test
+    fun anAmountAfterNaIsALength() {
+        val gym = p("Тренировка в 23 на 1.5 часа")
+        assertEquals("Тренировка", gym.title)
+        assertEquals(90, gym.durationMinutes)
+        assertEquals(LocalDate.of(2026, 9, 28), gym.date)
+        assertEquals(LocalDate.of(2027, 1, 15), p("на 15.01 маму записать").date)
+        assertEquals(LocalDate.of(2027, 5, 1), p("на 1.5 маму записать").date)
+    }
+
+    @Test
+    fun aSpanWithARepeatOrATimeLimitsTheRepeat() {
+        val pills = p("пить таблетки каждый день с 5 по 15 января")
+        assertEquals("пить таблетки", pills.title)
+        assertEquals(LocalDate.of(2027, 1, 5), pills.date)
+        assertNull(pills.endDate)
+        assertEquals("FREQ=DAILY;UNTIL=20270115", pills.repeat?.toRRule())
+        val course = p("с 5 по 15 января в 9 утра процедуры")
+        assertEquals("FREQ=DAILY;UNTIL=20270115", course.repeat?.toRRule())
+        assertEquals(LocalTime.of(9, 0), course.time)
+        // The 9th is a Saturday: "on weekdays" begins on Monday.
+        assertEquals(LocalDate.of(2027, 1, 11), p("по будням с 9 по 15 января смена").date)
+        val training = p("в субботу и воскресенье в 10 тренировка")
+        assertEquals("FREQ=DAILY;UNTIL=20261004", training.repeat?.toRRule())
+        assertEquals("FREQ=WEEKLY;BYDAY=SA,SU", p("каждую неделю в субботу и воскресенье в 10 бассейн").repeat?.toRRule())
+    }
+
+    @Test
+    fun aWordBeforeADateGoesWithIt() {
+        val gift = p("Подарок к 8 марта")
+        assertEquals("Подарок", gift.title)
+        assertEquals(LocalDate.of(2027, 3, 8), gift.date)
+    }
+
+    @Test
+    fun spansOfDays() {
+        val trip = p("Отпуск с 5 по 15 января")
+        assertEquals("Отпуск", trip.title)
+        assertEquals(LocalDate.of(2027, 1, 5), trip.date)
+        assertEquals(LocalDate.of(2027, 1, 15), trip.endDate)
+        val newYear = p("Поездка с 28 декабря по 3 января")
+        assertEquals(LocalDate.of(2026, 12, 28), newYear.date)
+        assertEquals(LocalDate.of(2027, 1, 3), newYear.endDate)
+        val weekend = p("в субботу и воскресенье дача")
+        assertEquals("дача", weekend.title)
+        assertEquals(LocalDate.of(2026, 10, 3), weekend.date)
+        assertEquals(LocalDate.of(2026, 10, 4), weekend.endDate)
+        assertNull(p("в субботу дача").endDate)
+    }
+
+    @Test
+    fun aLengthAloneCanStayInTheTitle() {
+        val eggs = parser.parse("Варить яйца 10 минут", lengthNeedsTime = true)
+        assertEquals("Варить яйца 10 минут", eggs.title)
+        assertNull(eggs.durationMinutes)
+        assertEquals(30, parser.parse("Созвон в 16 на полчаса", lengthNeedsTime = true).durationMinutes)
+    }
+
+    @Test
+    fun aRepeatWhoseTimeTodayHasPassedStartsWithTheNextOne() {
+        assertEquals(today.plusDays(1), p("каждый день в 8 зарядка").date)
+        assertEquals(today, p("каждый день в 18 прогулка").date)
+        assertEquals(LocalDate.of(2026, 10, 5), p("по понедельникам в 9 планёрка").date)
+    }
 }

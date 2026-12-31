@@ -112,7 +112,6 @@ import com.claudecode.countdown.data.Tool
 import com.claudecode.countdown.data.db.CalendarLayer
 import com.claudecode.countdown.data.db.DisplayMode
 import com.claudecode.countdown.data.db.Task
-import com.claudecode.countdown.data.db.TaskList
 import com.claudecode.countdown.data.Ics
 import com.claudecode.countdown.domain.Birthday
 import com.claudecode.countdown.domain.CalendarEntry
@@ -124,6 +123,7 @@ import com.claudecode.countdown.domain.calendarEntries
 import com.claudecode.countdown.domain.dayRange
 import com.claudecode.countdown.domain.hasRepeats
 import com.claudecode.countdown.domain.isVirtual
+import com.claudecode.countdown.domain.ruleFromStart
 import com.claudecode.countdown.domain.russianHolidays
 import com.claudecode.countdown.domain.shifted
 import com.claudecode.countdown.domain.timedDue
@@ -295,11 +295,7 @@ fun CalendarScreen(
     // Which calendars and kinds are shown (the side menu).
     val calendarColors = remember(calendars) { calendars.associate { it.id to it.color } }
     // The top level plus subtasks with a date of their own.
-    val datedSubtasks by remember(repo) { repo.observeDatedSubtasks() }.collectAsStateWithLifecycle(emptyList())
-    val shownTasks = remember(snapshot.tasks, datedSubtasks, snapshot.lists) {
-        val lists = snapshot.lists.mapTo(HashSet()) { it.id }
-        snapshot.tasks + datedSubtasks.filter { it.listId in lists }
-    }
+    val shownTasks = remember(snapshot.tasks, snapshot.datedSubtasks) { snapshot.tasks + snapshot.datedSubtasks }
     // Open tasks whose day has passed: shown on today, marked overdue.
     val overdueIds = remember(shownTasks, today) {
         shownTasks.filter { !it.happens && !it.isDone && it.dueDay()?.let { d -> d < today } == true }.mapTo(HashSet()) { it.id }
@@ -377,12 +373,11 @@ fun CalendarScreen(
         scope.launch {
             if (q.event) {
                 val calendarId = newEventCalendar()
-                val task = q.time.applyTo(Task(title = q.cleanTitle, isEvent = true, calendarId = calendarId, repeatRule = q.repeat))
+                val task = q.time.applyTo(Task(title = q.cleanTitle, isEvent = true, calendarId = calendarId, repeatRule = q.repeat)).ruleFromStart()
                 repo.saveEvent(task, repo.defaultReminders(calendarId, q.time.allDay))
             } else {
-                val due = if (q.timed) timedDue(q.time.startDate, q.time.start) else allDayDue(q.time.startDate)
-                val created = repo.create(Task(title = q.cleanTitle, listId = TaskList.INBOX_ID, repeatRule = q.repeat, dueAt = due.at, isAllDay = due.isAllDay, timeZone = due.timeZone))
-                if (q.timed) repo.addReminder(created.id, 0)
+                val created = repo.create(q.task(q.cleanTitle))
+                if (!created.isAllDay) repo.addReminder(created.id, 0)
             }
         }
     }
@@ -393,11 +388,10 @@ fun CalendarScreen(
         scope.launch {
             if (q.event) {
                 val calendarId = newEventCalendar()
-                val task = q.time.applyTo(Task(title = q.cleanTitle, isEvent = true, calendarId = calendarId, repeatRule = q.repeat))
+                val task = q.time.applyTo(Task(title = q.cleanTitle, isEvent = true, calendarId = calendarId, repeatRule = q.repeat)).ruleFromStart()
                 nav.openEditor(EventDraft(task, repo.defaultReminders(calendarId, q.time.allDay)))
             } else {
-                val due = if (q.timed) timedDue(q.time.startDate, q.time.start) else allDayDue(q.time.startDate)
-                val created = repo.create(Task(title = q.cleanTitle.ifEmpty { "Новая задача" }, repeatRule = q.repeat, dueAt = due.at, isAllDay = due.isAllDay, timeZone = due.timeZone))
+                val created = repo.create(q.task(q.cleanTitle.ifEmpty { "Новая задача" }))
                 nav.openTask(created.id)
             }
         }

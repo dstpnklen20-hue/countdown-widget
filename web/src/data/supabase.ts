@@ -111,8 +111,9 @@ export async function refresh(session: Session): Promise<Session> {
   return sessionFrom(JSON.parse(r.text));
 }
 
+/** Ends this browser's session only: without the scope the server would sign out the phone too. */
 export async function signOut(session: Session): Promise<void> {
-  try { await http("POST", `${SUPABASE_URL}/auth/v1/logout`, session.accessToken); } catch { /* signing out anyway */ }
+  try { await http("POST", `${SUPABASE_URL}/auth/v1/logout?scope=local`, session.accessToken); } catch { /* signing out anyway */ }
 }
 
 /** The table `sync_records` (supabase/schema.sql): every row of every app table, as JSON. */

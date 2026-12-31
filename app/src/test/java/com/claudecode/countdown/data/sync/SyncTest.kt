@@ -23,6 +23,8 @@ import java.time.Instant
 
 /** Behaves like supabase/schema.sql: older versions never overwrite newer ones, pulls in server order. */
 private class FakeServer : SyncApi {
+    /** The next push of this table is stored, but its answer never comes. */
+    var loseAnswerOf: SyncTable? = null
     val records = LinkedHashMap<Pair<String, String>, RemoteRecord>()
     private var clock = Instant.parse("2026-01-01T00:00:00Z")
 
@@ -33,6 +35,7 @@ private class FakeServer : SyncApi {
             clock = clock.plusMillis(1)
             this.records[r.kind to r.id] = r.copy(data = org.json.JSONObject(r.data.toString()), serverAt = clock)
         }
+        if (records.any { it.kind == loseAnswerOf?.table }) { loseAnswerOf = null; throw java.io.IOException("no answer") }
     }
 
     override suspend fun delete(kind: String, ids: List<String>) {
@@ -49,13 +52,14 @@ private class MemoryMarks : SyncMarks {
     override var pushedUpTo = 0L
     override var pulledUpTo: Instant? = null
     override var pendingDeletes: Set<String> = emptySet()
+    override var baseFilled = false
 }
 
-private class Device(context: Context, server: SyncApi, clock: () -> Long) {
+private class Device(context: Context, server: SyncApi, clock: () -> Long, base: SyncBase = MemoryBase()) {
     val db = AppDatabase.build(context, inMemory = true)
     val store = RowStore(db)
     val repo = TaskRepository(db) {}
-    val engine = SyncEngine(store, server, MemoryMarks(), clock)
+    val engine = SyncEngine(store, server, MemoryMarks(), clock, base)
     suspend fun sync(dedupeAll: Boolean = false, reconcile: Boolean = false) = withContext(Dispatchers.IO) { engine.run(dedupeAll, reconcile) }
 }
 
@@ -247,6 +251,98 @@ class SyncTest {
     @Test(expected = Backup.NotABackup::class)
     fun randomJsonIsNotABackup() {
         Backup.import(a.store, """{"hello": 1}""")
+    }
+
+    @Test
+    fun differentFieldsEditedOnTwoDevicesAreBothKept() = runBlocking {
+        val task = a.repo.create(Task(title = "Посылка", createdAt = time))
+        tick(); a.sync(); b.sync()
+        // Offline: A sets the priority, B writes a note later; then in either order both end up with both.
+        tick()
+        a.db.taskDao().upsert(a.repo.get(task.id)!!.copy(priority = 3, updatedAt = time))
+        tick()
+        b.db.taskDao().upsert(b.repo.get(task.id)!!.copy(content = "Код 7781", updatedAt = time))
+        tick()
+        b.sync(); a.sync(); b.sync()
+        for (d in listOf(a, b)) d.repo.get(task.id)!!.let { assertEquals(3 to "Код 7781", it.priority to it.content) }
+
+        // And setting a field back right after a sync is an edit like any other.
+        tick()
+        a.db.taskDao().upsert(a.repo.get(task.id)!!.copy(priority = 0, updatedAt = maxOf(time, a.repo.get(task.id)!!.updatedAt + 1)))
+        tick(); a.sync(); b.sync()
+        assertEquals(0, b.repo.get(task.id)!!.priority)
+    }
+
+    @Test
+    fun ticksOfOneHabitOnTwoDevicesAddUp() = runBlocking {
+        val habit = Habit(name = "Вода", goal = 8, createdAt = time)
+        a.db.habitDao().upsert(habit)
+        a.db.habitDao().upsertCheckIn(HabitCheckIn(habitId = habit.id, day = 100, count = 1, createdAt = time, updatedAt = time))
+        tick(); a.sync(); b.sync()
+        tick()
+        a.db.habitDao().upsertCheckIn(a.db.habitDao().checkIn(habit.id, 100)!!.copy(count = 2, updatedAt = time))
+        tick()
+        b.db.habitDao().upsertCheckIn(b.db.habitDao().checkIn(habit.id, 100)!!.copy(count = 3, updatedAt = time))
+        tick()
+        a.sync(); b.sync(); a.sync()
+        assertEquals(listOf(4, 4), listOf(a, b).map { it.db.habitDao().checkIn(habit.id, 100)!!.count })
+    }
+
+    /** A push whose answer is lost comes back with the next pull: it is this device's own version, not another's edit. */
+    private fun revertAfterALostAnswer(base: SyncBase) = runBlocking {
+        val d = Device(context, server, clock, base)
+        val task = d.repo.create(Task(title = "Отчёт", createdAt = time))
+        val habit = Habit(name = "Вода", goal = 8, createdAt = time)
+        d.db.habitDao().upsert(habit)
+        d.db.habitDao().upsertCheckIn(HabitCheckIn(habitId = habit.id, day = 100, count = 1, createdAt = time, updatedAt = time))
+        tick(); d.sync(); tick()
+        suspend fun edit(priority: Int, count: Int) {
+            d.db.taskDao().upsert(d.repo.get(task.id)!!.let { it.copy(priority = priority, updatedAt = maxOf(time, it.updatedAt + 1)) })
+            d.db.habitDao().upsertCheckIn(d.db.habitDao().checkIn(habit.id, 100)!!.copy(count = count, updatedAt = time))
+        }
+        for (table in listOf(SyncTable.TASKS, SyncTable.CHECKINS)) {
+            edit(priority = 3, count = 2)
+            server.loseAnswerOf = table
+            runCatching { d.sync() }
+            tick()
+            edit(priority = 0, count = 3)
+            tick(); d.sync(); tick(); d.sync()
+            assertEquals(0 to 3, d.repo.get(task.id)!!.priority to d.db.habitDao().checkIn(habit.id, 100)!!.count)
+            tick()
+            edit(priority = 0, count = 1)
+            tick(); d.sync(); tick()
+        }
+        d.db.close()
+    }
+
+    @Test
+    fun anUndoneEditStaysUndoneWhenTheAnswerWasLost() = revertAfterALostAnswer(MemoryBase())
+
+    @Test
+    fun theSameWithTheStoredBase() = StoredBase(context).run { clear(); revertAfterALostAnswer(this); close() }
+
+    @Test
+    fun arrivedRowsAreReportedEvenIfSendingFails() = runBlocking {
+        a.repo.create(Task(title = "С телефона", createdAt = time))
+        tick(); a.sync()
+        b.repo.create(Task(title = "С планшета", createdAt = time))
+        tick()
+        var told = 0
+        server.loseAnswerOf = SyncTable.TASKS
+        runCatching { withContext(Dispatchers.IO) { b.engine.run { told++ } } }
+        assertEquals(1, told)
+    }
+
+    @Test
+    fun storedBaseRemembersRows() {
+        val base = StoredBase(context)
+        val row = org.json.JSONObject().put("id", "x").put("title", "раз").put("updatedAt", 5)
+        base.put(SyncTable.TASKS, listOf(row))
+        base.fill(SyncTable.TASKS, listOf(org.json.JSONObject().put("id", "x").put("title", "два")))
+        assertEquals("раз", base.get(SyncTable.TASKS, "x")!!.getString("title"))
+        base.remove(SyncTable.TASKS, listOf("x"))
+        assertNull(base.get(SyncTable.TASKS, "x"))
+        base.close()
     }
 
     private data class Live(val id: String, val title: String, val listId: String)

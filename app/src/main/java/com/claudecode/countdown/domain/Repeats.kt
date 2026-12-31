@@ -43,6 +43,9 @@ fun Task.nextOccurrence(completedAt: Long, catchUp: Boolean = true): Task? {
     )
 }
 
+/** The moment [at] of the task that many days later, at the same time of day in the task's zone. */
+fun Task.daysLater(at: Long, days: Long): Long = Instant.ofEpochMilli(at).atZone(zone()).plusDays(days).toInstant().toEpochMilli()
+
 fun Task.repeatDescription(): String? =
     RepeatRule.parse(repeatRule)?.describe()
 

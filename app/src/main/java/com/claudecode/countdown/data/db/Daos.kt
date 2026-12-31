@@ -94,9 +94,19 @@ interface TaskDao {
     @Query("UPDATE tasks SET deleted = 0, updatedAt = max(:at, updatedAt + 1) WHERE deleted = 1 AND listId = :listId AND updatedAt >= :deletedAt")
     suspend fun restoreInList(listId: String, deletedAt: Long, at: Long = now())
 
+    /**
+     * Marks tasks "Отменить" takes back: deleted on every device, but not in the trash (createdAt 0),
+     * as there is nothing in them to restore. Port: takeBack in web/src/data/actions.ts.
+     */
+    @Query("UPDATE tasks SET deleted = 1, createdAt = 0, updatedAt = max(:at, updatedAt + 1) WHERE id = :id OR parentId = :id")
+    suspend fun takeBack(id: String, at: Long = now())
+
+    @Query("SELECT * FROM tasks WHERE deleted = 0 AND parentId = :parentId")
+    suspend fun subtasksOf(parentId: String): List<Task>
+
     /** Deleted tasks, newest first; subtasks only while their parent is alive (otherwise they return with it). */
     @Query(
-        "SELECT * FROM tasks WHERE deleted = 1 AND " +
+        "SELECT * FROM tasks WHERE deleted = 1 AND createdAt != 0 AND " +
             "(parentId IS NULL OR parentId IN (SELECT id FROM tasks WHERE deleted = 0)) ORDER BY updatedAt DESC"
     )
     fun observeTrash(): Flow<List<Task>>
@@ -145,6 +155,9 @@ interface ChecklistDao {
 
     @Query("SELECT * FROM checklist_items WHERE deleted = 0 AND taskId = :taskId ORDER BY sortOrder, createdAt")
     suspend fun forTask(taskId: String): List<ChecklistItem>
+
+    @Query("SELECT * FROM checklist_items WHERE deleted = 0 ORDER BY sortOrder, createdAt")
+    fun observeAll(): Flow<List<ChecklistItem>>
 
     @Query(
         "SELECT taskId, COUNT(*) AS total, SUM(CASE WHEN checked THEN 1 ELSE 0 END) AS done " +

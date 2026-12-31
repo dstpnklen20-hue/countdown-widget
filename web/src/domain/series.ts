@@ -1,8 +1,8 @@
 import { DateTime } from "luxon";
-import { type DayOfWeek, type LocalDate, daysBetween, parts, plusDays } from "../core/date";
+import { type DayOfWeek, type LocalDate, dayOfWeek, daysBetween, lengthOfMonth, parts, plusDays } from "../core/date";
 import { advanced, nextAfter, parseRule, toRRule } from "../core/repeatRule";
 import { type Task, newId } from "../data/model";
-import { dueDay, zone } from "./dates";
+import { dueDay, localDateOf, seriesOffset, zone } from "./dates";
 import { nextOccurrence, skippedDays, toExDates } from "./tasks";
 import { DEFAULT_BLOCK_MINUTES, MIN_BLOCK_MINUTES } from "./calendar";
 
@@ -25,7 +25,8 @@ export const TASK_SCOPES: { key: SeriesScope; label: string }[] = [
 /** Whether a move has to ask which repeats it is for: a finished task has none left. */
 export const hasRepeats = (t: Task): boolean => t.repeatRule != null && t.dueAt != null && (!!t.isEvent || t.status === "OPEN");
 
-export const withSkipped = (t: Task, day: LocalDate): Task => ({ ...t, exDates: toExDates([...skippedDays(t), day]) });
+/** [day] is a day here; the series keeps the days it skips in its own zone. */
+export const withSkipped = (t: Task, day: LocalDate): Task => ({ ...t, exDates: toExDates([...skippedDays(t), plusDays(day, seriesOffset(t))]) });
 
 /**
  * Due days of a repeating entry from its first one up to [until], skipped ones included (they
@@ -37,13 +38,14 @@ export function occurrenceDays(t: Task, until: LocalDate, max = 5_000): LocalDat
   const out = [first];
   let r = parseRule(t.repeatRule);
   if (!r) return out;
-  let day = first;
+  const offset = seriesOffset(t);
+  let day = plusDays(first, offset);
   while (out.length < max) {
     const next = nextAfter(r, day);
-    if (!next || next > until) break;
+    if (!next || plusDays(next, -offset) > until) break;
     r = advanced(r);
     day = next;
-    out.push(day);
+    out.push(plusDays(day, -offset));
   }
   return out;
 }
@@ -79,17 +81,36 @@ export function shifted(t: Task, occurrence: LocalDate, startMinutes: number, en
   return { ...occ, startAt: due, dueAt: end };
 }
 
-/** The same rule for a series moved by [days]: its weekdays, day of the month and last day move along. */
-function movedRule(rrule: string | null, days: number, movedTo: LocalDate): string | null {
+/**
+ * The same rule for a series moved by [days], the occurrence now on [movedTo]: its weekdays, day of the
+ * month and last day move along. "The last Thursday" moved to a Friday becomes the last Friday when
+ * that Friday is the month's last, else the first (second...) one.
+ */
+export function movedRule(rrule: string | null, days: number, movedTo: LocalDate): string | null {
   const r = parseRule(rrule);
   if (!r || days === 0) return rrule;
   const turn = (d: DayOfWeek) => ((((d - 1 + days) % 7) + 7) % 7) + 1 as DayOfWeek;
+  const dayOfMonth = parts(movedTo)[2];
+  const last = dayOfMonth + 7 > lengthOfMonth(movedTo);
+  const ordinal = (was: number) => (last && (was < 0 || dayOfMonth > 28) ? -1 : Math.ceil(dayOfMonth / 7));
   return toRRule({
     ...r,
-    byDay: r.freq === "WEEKLY" ? r.byDay.map((w) => ({ ...w, day: turn(w.day) })).sort((a, b) => a.day - b.day) : r.byDay,
+    byDay: r.freq === "WEEKLY" ? r.byDay.map((w) => ({ ...w, day: turn(w.day) })).sort((a, b) => a.day - b.day)
+      : r.byDay.length === 1 && r.byDay[0].ordinal ? [{ day: dayOfWeek(movedTo), ordinal: ordinal(r.byDay[0].ordinal) }]
+        : r.byDay,
     byMonthDay: r.byMonthDay != null && r.byMonthDay > 0 ? parts(movedTo)[2] : r.byMonthDay,
     until: r.until != null ? plusDays(r.until, days) : null,
   });
+}
+
+/**
+ * A rule read from a text names the days a thing starts on ("каждый понедельник с 23 до 1"), and the
+ * series is counted by the days it ends on: past midnight the rule moves along.
+ */
+export function ruleFromStart<T extends Partial<Task>>(t: T): T {
+  if (!t.repeatRule || t.startAt == null || t.dueAt == null || t.isAllDay) return t;
+  const from = localDateOf(t.startAt), to = localDateOf(t.dueAt);
+  return from === to ? t : { ...t, repeatRule: movedRule(t.repeatRule, daysBetween(from, to), to) };
 }
 
 /** What one change of a series does: rows to store as they are now, and ids that go to the trash. */
@@ -140,7 +161,8 @@ export function editSeries(master: Task, occurrence: LocalDate, edited: Task, sc
       const sameRule = edited.repeatRule === master.repeatRule;
       const editedDay = dueDay(edited) ?? occurrence;
       const days = daysBetween(occurrence, editedDay);
-      const skipped = [...skippedDays(master)].filter((d) => d >= occurrence).map((d) => plusDays(d, days));
+      const from = plusDays(occurrence, seriesOffset(master));
+      const skipped = [...skippedDays(master)].filter((d) => d >= from).map((d) => plusDays(d, days));
       return {
         save: [
           ended,
@@ -160,7 +182,12 @@ export function deleteFromSeries(master: Task, occurrence: LocalDate, scope: Ser
   const first = dueDay(master);
   const repeats = master.repeatRule != null && first != null;
   if (!repeats || scope === "ALL") return { save: [], delete: [master.id] };
-  if (scope === "ONE") return { save: [withSkipped(master, occurrence)], delete: [] };
+  if (scope === "ONE") {
+    // An open task always stands on its own day, so it goes on to the next one instead (as in editSeries).
+    if (master.isEvent || occurrence > first!) return { save: [withSkipped(master, occurrence)], delete: [] };
+    const rest = nextOccurrence(master, master.dueAt!, false);
+    return rest ? { save: [rest], delete: [] } : { save: [], delete: [master.id] };
+  }
   if (occurrence <= first!) return { save: [], delete: [master.id] };
   return { save: [splitSeries(master, occurrence)[0]], delete: [] };
 }
@@ -174,10 +201,11 @@ function splitSeries(master: Task, occurrence: LocalDate): [Task, string | null]
   const r = parseRule(master.repeatRule);
   if (!r) return [master, null];
   const before = occurrenceDays(master, plusDays(occurrence, -1)).length;
-  const ended = r.count != null ? { ...r, count: before } : { ...r, until: plusDays(occurrence, -1) };
+  const from = plusDays(occurrence, seriesOffset(master));
+  const ended = r.count != null ? { ...r, count: before } : { ...r, until: plusDays(from, -1) };
   const rest = r.count != null ? { ...r, count: Math.max(r.count - before, 1) } : r;
   return [
-    { ...master, repeatRule: toRRule(ended), exDates: toExDates([...skippedDays(master)].filter((d) => d < occurrence)) },
+    { ...master, repeatRule: toRRule(ended), exDates: toExDates([...skippedDays(master)].filter((d) => d < from)) },
     toRRule(rest),
   ];
 }

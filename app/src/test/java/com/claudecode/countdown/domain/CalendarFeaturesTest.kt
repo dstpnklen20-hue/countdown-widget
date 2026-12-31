@@ -141,4 +141,19 @@ class CalendarFeaturesTest {
         assertTrue(s.isQuiet(3 * 60))
         assertTrue(!s.isQuiet(12 * 60))
     }
+
+    @Test
+    fun ownIcsFileComesBackToTheSameTask() {
+        val day = LocalDate.of(2026, 10, 5)
+        val task = Task(title = "C:\\new, отчёт", startAt = timedDue(day, LocalTime.of(15, 0)).at, dueAt = timedDue(day, LocalTime.of(16, 30)).at)
+        val back = Ics.parse(Ics.write(listOf(IcsItem(task, emptyList())))).single().task
+        assertEquals(listOf(task.id, task.title, task.startAt, task.dueAt), listOf(back.id, back.title, back.startAt, back.dueAt))
+    }
+
+    @Test
+    fun aTypedSpanOfDaysIsAllDay() {
+        val today = LocalDate.of(2026, 9, 28)
+        val r = com.claudecode.countdown.ui.calendar.naturalText(com.claudecode.countdown.ui.EventTime.at(today, null), "Отпуск с 5 по 15 января", today, LocalTime.of(14, 0))
+        assertEquals(listOf(LocalDate.of(2027, 1, 5), LocalDate.of(2027, 1, 15), true, "Отпуск"), listOf(r.time.startDate, r.time.endDate, r.time.allDay, r.title))
+    }
 }

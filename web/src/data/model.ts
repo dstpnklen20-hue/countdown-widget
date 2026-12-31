@@ -134,6 +134,12 @@ export function idOf<K extends Kind>(kind: K, row: Tables[K]): string {
   return kind === "task_tags" ? `${(row as TaskTag).taskId}|${(row as TaskTag).tagId}` : (row as Synced).id;
 }
 
+/**
+ * Whether a deleted task belongs in the trash. Copies taken back by "Отменить" stay as deleted rows,
+ * so every device drops them, but with createdAt 0: there is nothing in them to restore.
+ */
+export const inTrash = (t: Task): boolean => !!t.deleted && t.createdAt !== 0;
+
 export const newId = (): string => crypto.randomUUID();
 export const now = (): number => Date.now();
 

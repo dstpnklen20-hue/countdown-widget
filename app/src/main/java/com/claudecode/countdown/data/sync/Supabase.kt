@@ -134,8 +134,9 @@ object SupabaseAuth {
         return sessionFrom(JSONObject(r.body))
     }
 
+    /** Ends this phone's session only: the site and other phones stay signed in. */
     suspend fun signOut(session: Session) {
-        runCatching { http("POST", "${SupabaseConfig.URL}/auth/v1/logout", session.accessToken) }
+        runCatching { http("POST", "${SupabaseConfig.URL}/auth/v1/logout?scope=local", session.accessToken) }
     }
 }
 

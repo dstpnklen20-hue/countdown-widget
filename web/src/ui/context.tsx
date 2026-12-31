@@ -1,7 +1,9 @@
 import { createContext, useContext, useEffect, useState, useSyncExternalStore } from "react";
 import type { Actions } from "../data/actions";
 import type { Store } from "../data/store";
-import { todayDate } from "../domain/dates";
+import type { Task } from "../data/model";
+import { dueDay, todayDate } from "../domain/dates";
+import { formatDay } from "./format";
 
 export interface Toast {
   text: string;
@@ -21,6 +23,24 @@ export function useData(): AppContext {
   const ctx = useContext(Ctx);
   useSyncExternalStore(ctx.store.subscribe, () => ctx.store.version);
   return ctx;
+}
+
+/**
+ * Ticks a task off (or back) and says so, with a way back. Used wherever there is a checkbox, so a
+ * repeating task, which just moves to its next day, never seems to do nothing.
+ */
+export function useDone(): (t: Task, status?: "DONE" | "WONT_DO") => void {
+  const { store, actions, toast } = useData();
+  return (t, status = "DONE") => {
+    if (t.status !== "OPEN") {
+      const undo = actions.setDone(t, false);
+      return toast({ text: `«${t.title}» снова в работе`, undo });
+    }
+    const undo = actions.setDone(t, true, status);
+    const after = store.get("tasks", t.id);
+    const next = after?.status === "OPEN" && after.dueAt !== t.dueAt ? dueDay(after) : null;
+    toast({ text: `«${t.title}» ${status === "DONE" ? "выполнена" : "— не буду делать"}${next ? `, следующий раз: ${formatDay(next, todayDate()).toLowerCase()}` : ""}`, undo });
+  };
 }
 
 /** The state of sync, for the few places that show it (redraws on its every change, unlike [useData]). */

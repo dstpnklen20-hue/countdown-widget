@@ -1,8 +1,8 @@
 import { DateTime } from "luxon";
 import { type LocalDate, date, daysBetween, parts, plusDays } from "../core/date";
-import { advanced, nextAfter, parseRule } from "../core/repeatRule";
+import { type RepeatRule, advanced, nextAfter, parseRule } from "../core/repeatRule";
 import { blank, type Task } from "../data/model";
-import { allDayDue, dueDay, localTimeOf, zone } from "./dates";
+import { allDayDue, dueDay, localTimeOf, seriesOffset, zone } from "./dates";
 import { isDone, skippedDays } from "./tasks";
 
 /** Port of domain/CalendarProjection.kt, Timeline.kt (layout) and Holidays.kt. */
@@ -105,10 +105,24 @@ export function calendarRows(live: Task[]): Task[] {
 }
 
 /**
+ * A day to go on from instead of [day], just before [target]: whole periods later, so the rule gives
+ * the same days from it. A series begun years ago needs no walk through all of them. Counted, monthly
+ * and yearly rules start from [day] itself.
+ */
+function skipAhead(r: RepeatRule, day: LocalDate, target: LocalDate): LocalDate {
+  if (r.count != null || (r.freq !== "DAILY" && r.freq !== "WEEKLY")) return day;
+  const period = r.interval * (r.freq === "WEEKLY" ? 7 : 1);
+  const periods = Math.floor(daysBetween(day, target) / period) - 1;
+  return periods > 0 ? plusDays(day, periods * period) : day;
+}
+
+/**
  * Entries for [start]..[end] inclusive. Repeating open tasks and events are expanded into their
  * future occurrences (not for "repeat from completion", whose dates are unknown in advance).
+ * The rule is followed in the entry's own zone: "every weekday at 9" set in Baku is Sunday to
+ * Thursday evening in Los Angeles, not Monday to Friday.
  */
-export function calendarEntries(tasks: Task[], start: LocalDate, end: LocalDate, maxPerTask = 400): Map<LocalDate, CalendarEntry[]> {
+export function calendarEntries(tasks: Task[], start: LocalDate, end: LocalDate, maxPerTask = 5_000): Map<LocalDate, CalendarEntry[]> {
   const out: CalendarEntry[] = [];
   // Entries that don't repeat and lie well outside the range need no date work (with a margin for time zones).
   const earliest = Date.parse(`${start}T00:00:00Z`) - 2 * 86_400_000;
@@ -123,17 +137,20 @@ export function calendarEntries(tasks: Task[], start: LocalDate, end: LocalDate,
     };
     const skipped = skippedDays(t);
     // An open task always stands on its own day (the lists show it there too); only later repeats are skipped.
-    if (day <= last && (!skipped.has(day) || !t.isEvent)) add(day, false);
+    const offset = t.repeatRule ? seriesOffset(t) : 0;
+    const here = (d: LocalDate) => (offset ? plusDays(d, -offset) : d);
+    const own = offset ? plusDays(day, offset) : day;
+    if (day <= last && (!skipped.has(own) || !t.isEvent)) add(day, false);
     if ((isDone(t) && !t.isEvent) || t.repeatFrom === "COMPLETION") continue;
     let r = parseRule(t.repeatRule);
     if (!r) continue;
-    let current = day;
+    let current = skipAhead(r, own, start);
     for (let steps = 0; steps < maxPerTask; steps++) {
       const next = nextAfter(r, current);
-      if (!next || next > last) break;
+      if (!next || here(next) > last) break;
       r = advanced(r);
       current = next;
-      if (next >= start && !skipped.has(next)) add(next, true);
+      if (here(next) >= start && !skipped.has(next)) add(here(next), true);
     }
   }
   const byDay = new Map<LocalDate, CalendarEntry[]>();

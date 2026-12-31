@@ -1,6 +1,10 @@
 package com.claudecode.countdown.ui.calendar
 
+import com.claudecode.countdown.data.db.Task
+import com.claudecode.countdown.data.db.TaskList
 import com.claudecode.countdown.domain.MIN_BLOCK_MINUTES
+import com.claudecode.countdown.domain.allDayDue
+import com.claudecode.countdown.domain.timedDue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -80,6 +84,16 @@ data class QuickDraft(
         }
     }
 
+    /** The draft as a task: due at its start, or on whole days when a span of days was typed. */
+    fun task(title: String): Task {
+        val days = parsed.wholeDays
+        val due = if (timed && !days) timedDue(time.startDate, time.start) else allDayDue(if (days) time.endDate else time.startDate)
+        return Task(
+            title = title, listId = TaskList.INBOX_ID, repeatRule = repeat, startAt = if (days) allDayDue(time.startDate).at else null,
+            dueAt = due.at, isAllDay = due.isAllDay, timeZone = due.timeZone,
+        )
+    }
+
     /** The minutes of [day] the draft covers on the time grid; null when it is not there. */
     fun minutesOn(day: LocalDate): IntRange? {
         if (time.allDay || !timed) return null
@@ -90,8 +104,8 @@ data class QuickDraft(
     }
 }
 
-/** What a typed title says about when: the time it gives, the rest of the title, a repeat. */
-data class NaturalText(val time: EventTime, val title: String, val repeat: String?, val recognized: List<String>, val timeGiven: Boolean)
+/** What a typed title says about when: the time it gives, the rest of the title, a repeat; [wholeDays] for a span of days. */
+data class NaturalText(val time: EventTime, val title: String, val repeat: String?, val recognized: List<String>, val timeGiven: Boolean, val wholeDays: Boolean = false)
 
 /**
  * Reads dates, times, ranges and lengths out of [text] ("Встреча завтра в 15:00 2 часа") and
@@ -108,6 +122,10 @@ fun naturalText(picked: EventTime, text: String, today: LocalDate = LocalDate.no
         r.endTime != null -> day.atTime(r.endTime).let { if (it <= from) it.plusDays(1) else it }
         r.durationMinutes != null -> from.plusMinutes(r.durationMinutes!!.toLong())
         else -> from.plus(length)
+    }
+    // "с 5 по 15 января": the whole days from the first to the last.
+    r.endDate?.let { last ->
+        return NaturalText(EventTime(day, picked.start, last, picked.end, true), r.title, r.repeat?.toRRule(), r.recognized, false, wholeDays = true)
     }
     val allDay = picked.allDay && r.time == null
     return NaturalText(
