@@ -93,7 +93,8 @@ https://dstpnklen20-hue.github.io/countdown-widget/ . `tasks` = `main`.
   `EventDetails`, `CalendarSettings`, `CalendarSearch`, `ArrangePanel` — задачи без даты,
   группы в `domain/Arrange.kt`), `EventTime` и пикеры — `ui/EventEditor.kt`.
   v6: место, календарь (`calendars`, `CalendarLayer.PERSONAL_ID`), исключения серии (`exDates`, `seriesId`,
-  логика в `domain/Series.kt`: «только это / последующие / все»), `eventType`, `Reminder.kind` (будильник →
+  логика в `domain/Series.kt`: «только это / последующие / все»; у задач — так же, через
+  `TaskRepository.moveOccurrence`: строка задачи всегда ближайший повтор, поэтому «только эту» двигает серию на следующий), `eventType`, `Reminder.kind` (будильник →
   `reminders/AlarmActivity`). Праздники и дни рождения — не хранятся (`domain/Holidays.kt`, id `virtual:`).
   v7: `startZone/endZone` — пояса начала и конца события (`EventTime` хранит их). Пояс всего приложения —
   `AppZone.apply()` (TimeZone.setDefault): при смене пояса телефона Android его сбрасывает, поэтому

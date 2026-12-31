@@ -114,4 +114,68 @@ class SeriesTest {
         val after = timedDue(monday, LocalTime.of(9, 30)).at
         assertEquals(timedDue(monday.plusDays(2), LocalTime.of(9, 0)).at, reminderTrigger(master, reminder, after = after))
     }
+
+    /** The same as a daily task: ticked off, so its row is the nearest occurrence. */
+    private fun dailyTask(rule: String = "FREQ=DAILY") = daily(rule).copy(isEvent = false)
+
+    @Test
+    fun movingTheNearestTaskAloneSendsTheSeriesToTheNextDay() {
+        val master = dailyTask()
+        val change = editSeries(master, monday, master.at(monday, 11, 12), SeriesScope.ONE, now = 1)
+        val (series, moved) = change.save
+        assertEquals(master.id, series.id)
+        // Not on Monday any more: in the lists the task must not stand there twice.
+        assertEquals(monday.plusDays(1), series.dueDay(zone))
+        assertNull(moved.repeatRule)
+        val shown = days(change.save)
+        assertEquals(listOf(LocalTime.of(11, 0)), shown[monday])
+        for (i in 1L..6L) assertEquals(listOf(LocalTime.of(9, 0)), shown[monday.plusDays(i)])
+    }
+
+    @Test
+    fun movingALaterTaskAloneLeavesTheRestAndIsPassedOverWhenTicking() {
+        val master = dailyTask("FREQ=DAILY;COUNT=5")
+        val tuesday = monday.plusDays(1)
+        val change = editSeries(master, tuesday, master.at(tuesday, 14, 15), SeriesScope.ONE, now = 1)
+        val shown = days(change.save)
+        assertEquals(5, shown.size)
+        assertEquals(listOf(LocalTime.of(14, 0)), shown[tuesday])
+        assertEquals(listOf(LocalTime.of(9, 0)), shown[monday])
+        val next = change.save[0].nextOccurrence(master.dueAt!!, catchUp = false)!!
+        assertEquals(monday.plusDays(2), next.dueDay(zone))
+        assertEquals("FREQ=DAILY;COUNT=3", next.repeatRule)
+        assertNull(next.exDates)
+    }
+
+    @Test
+    fun movingTheLastTaskOfASeriesAloneEndsIt() {
+        val master = dailyTask("FREQ=DAILY;COUNT=1")
+        val moved = editSeries(master, monday, master.at(monday, 11, 12), SeriesScope.ONE, now = 1).save.single()
+        assertEquals(master.id, moved.id)
+        assertNull(moved.repeatRule)
+    }
+
+    @Test
+    fun movingFollowingOrAllTasks() {
+        val master = dailyTask()
+        val thursday = monday.plusDays(3)
+        val following = days(editSeries(master, thursday, master.at(thursday, 18, 19), SeriesScope.FOLLOWING, now = 1).save)
+        assertEquals(listOf(LocalTime.of(9, 0)), following[monday.plusDays(2)])
+        assertEquals(listOf(LocalTime.of(18, 0)), following[thursday])
+        assertEquals(listOf(LocalTime.of(18, 0)), following[monday.plusDays(5)])
+        val all = days(editSeries(master, thursday, master.at(thursday, 18, 19), SeriesScope.ALL, now = 1).save)
+        assertEquals(7, all.size)
+        assertTrue(all.values.all { it == listOf(LocalTime.of(18, 0)) })
+    }
+
+    @Test
+    fun aWeeklySeriesMovedToAnotherDayRepeatsOnThatDay() {
+        val master = dailyTask("FREQ=WEEKLY;BYDAY=MO").copy(exDates = "2026-10-19")
+        val next = monday.plusWeeks(1)
+        val all = editSeries(master, next, master.at(next.plusDays(2), 9, 10), SeriesScope.ALL, now = 1).save
+        assertEquals("FREQ=WEEKLY;BYDAY=WE", all.single().repeatRule)
+        assertEquals("2026-10-21", all.single().exDates)
+        val following = days(editSeries(master, next, master.at(next.plusDays(2), 9, 10), SeriesScope.FOLLOWING, now = 1).save, monday.plusWeeks(4))
+        assertEquals(setOf(monday, LocalDate.of(2026, 10, 14), LocalDate.of(2026, 10, 28)), following.keys)
+    }
 }

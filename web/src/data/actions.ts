@@ -121,7 +121,7 @@ export class Actions {
       return back;
     }
     const [copy] = this.store.put("tasks",
-      { ...task, id: newId(), status, completedAt: at, repeatRule: null, displayMode: "NORMAL", createdAt: at, updatedAt: at },
+      { ...task, id: newId(), status, completedAt: at, repeatRule: null, exDates: null, displayMode: "NORMAL", createdAt: at, updatedAt: at },
       next);
     const checked = this.checklist(task.id).filter((c) => c.checked);
     if (checked.length) this.store.put("checklist_items", ...checked.map((c) => ({ ...c, checked: 0 as const })));
@@ -384,6 +384,57 @@ export class Actions {
       if (back.length) this.store.put("tasks", ...back);
       if (change.save.length) this.store.put("tasks", { ...master, updatedAt: this.store.get("tasks", master.id)?.updatedAt ?? master.updatedAt });
     };
+  }
+
+  /**
+   * Moves the occurrence of the repeating task [master] due on [occurrence] to where [edited] has it,
+   * for [scope] (TaskRepository.moveOccurrence). A row this creates is a task like the series: with
+   * its reminders, tags, checklist and subtasks. Returns how to undo it.
+   */
+  moveOccurrence(master: Task, occurrence: LocalDate, edited: Task, scope: SeriesScope): () => void {
+    // The nearest occurrence takes what is already ticked along; the series starts the next one afresh.
+    const nearest = scope === "ONE" && occurrence === dueDay(master);
+    const change = editSeries(master, occurrence, edited, scope, now());
+    const created: string[] = [];
+    for (const row of change.save) {
+      const isNew = !this.store.get("tasks", row.id);
+      this.store.put("tasks", row);
+      if (isNew) {
+        created.push(row.id);
+        this.copyParts(master.id, row.id, nearest);
+      }
+    }
+    // As with any task that gets a time: a reminder at that time.
+    const moved = change.save[change.save.length - 1];
+    if (master.isAllDay && !moved.isAllDay && !this.reminders(moved.id).length) this.addReminder(moved.id, 0);
+    const ticked = nearest && created.length ? this.checklist(master.id).filter((c) => c.checked) : [];
+    if (ticked.length) this.store.put("checklist_items", ...ticked.map((c) => ({ ...c, checked: 0 as const })));
+    return () => {
+      const gone = this.store.all("tasks").filter((t) => !t.deleted && (created.includes(t.id) || (t.parentId != null && created.includes(t.parentId))));
+      if (gone.length) this.store.put("tasks", ...gone.map((t) => ({ ...t, deleted: 1 as const })));
+      this.store.put("tasks", { ...master, updatedAt: this.store.get("tasks", master.id)?.updatedAt ?? master.updatedAt });
+      if (ticked.length) this.store.put("checklist_items", ...ticked.map((c) => ({ ...c, updatedAt: this.store.get("checklist_items", c.id)?.updatedAt ?? c.updatedAt })));
+    };
+  }
+
+  /** Gives the new task [to] the reminders, tags, checklist and subtasks of [from]; the dates of subtasks stay with the originals. */
+  private copyParts(from: string, to: string, keepTicks: boolean): void {
+    this.setReminders(to, this.reminders(from).filter((r) => r.absoluteAt == null).map((r) => ({ offsetMinutes: r.offsetMinutes ?? 0, kind: r.kind })));
+    const tags = this.tagNames(from);
+    if (tags.length) this.setTags(to, tags);
+    const items = this.checklist(from);
+    if (items.length) {
+      this.store.put("checklist_items", ...items.map((c) =>
+        blank.checklistItem({ taskId: to, title: c.title, sortOrder: c.sortOrder, checked: keepTicks ? c.checked : 0 })));
+    }
+    const at = now();
+    const subs = this.store.live("tasks").filter((t) => t.parentId === from);
+    if (subs.length) {
+      this.store.put("tasks", ...subs.map((t) => ({
+        ...t, id: newId(), parentId: to, startAt: null, dueAt: null, isAllDay: 0 as const, timeZone: null, repeatRule: null, exDates: null,
+        ...(keepTicks ? {} : { status: "OPEN" as const, completedAt: null }), createdAt: at, updatedAt: at,
+      })));
+    }
   }
 
   /** Stores what an .ics file holds; an entry seen before (same UID) is updated (Ics.import). Returns how many. */

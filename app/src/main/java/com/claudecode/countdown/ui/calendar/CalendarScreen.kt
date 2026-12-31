@@ -122,6 +122,7 @@ import com.claudecode.countdown.domain.atOccurrence
 import com.claudecode.countdown.domain.birthdayEvents
 import com.claudecode.countdown.domain.calendarEntries
 import com.claudecode.countdown.domain.dayRange
+import com.claudecode.countdown.domain.hasRepeats
 import com.claudecode.countdown.domain.isVirtual
 import com.claudecode.countdown.domain.russianHolidays
 import com.claudecode.countdown.domain.shifted
@@ -231,8 +232,8 @@ internal fun textOn(fill: Color): Color = if (fill.luminance() > 0.36f) Color(0x
 internal val ru = Locale("ru")
 internal val WEEK_DAYS = listOf("пн", "вт", "ср", "чт", "пт", "сб", "вс")
 
-/** A block dragged to a new time, waiting for the user to say which occurrences it moves. */
-private data class PendingShift(val entry: CalendarEntry, val moved: Task)
+/** The occurrence of the repeating [task] due on [occurrence], dragged to where [moved] is, waiting for the user to say which ones move. */
+private data class PendingShift(val task: Task, val occurrence: LocalDate, val moved: Task)
 
 /** What the calendar asks of the screens around it. */
 class CalendarNav(
@@ -426,28 +427,36 @@ fun CalendarScreen(
         }
     }
 
-    /** A task dropped on the time grid gets that time and the default length, with a reminder; on the all-day strip ([minute] null) just the day. */
-    fun scheduleTask(id: String, day: LocalDate, minute: Int?) {
+    /** A task dropped on the time grid gets that time and the default length, with a reminder; on the all-day strip ([minute] null) just the day. A repeating one asks which repeats move. */
+    fun scheduleTask(id: String, day: LocalDate, minute: Int?, occurrence: LocalDate?) {
         scope.launch {
             val before = repo.get(id) ?: return@launch
+            val due = if (minute == null) allDayDue(day) else timedDue(day, LocalTime.of(minute / 60, minute % 60))
+            val planned = if (minute == null) before.copy(startAt = null, dueAt = due.at, isAllDay = true, timeZone = due.timeZone)
+            else before.copy(startAt = due.at, dueAt = due.at + settings.eventMinutes * 60_000L, isAllDay = false, timeZone = due.timeZone)
+            val from = occurrence ?: before.dueDay()
+            if (before.hasRepeats && from != null) {
+                // Dropped back where it was: nothing to ask.
+                if (planned.dueAt != before.atOccurrence(from).dueAt || planned.isAllDay != before.isAllDay) pendingShift = PendingShift(before, from, planned)
+                return@launch
+            }
+            repo.update(planned)
             if (minute == null) {
-                val due = allDayDue(day)
-                repo.update(before.copy(startAt = null, dueAt = due.at, isAllDay = true, timeZone = due.timeZone))
                 container.undo.offer("«${before.title}» — ${day.format(DateTimeFormatter.ofPattern("d MMMM", ru))}") { repo.update(before) }
                 return@launch
             }
-            val start = timedDue(day, LocalTime.of(minute / 60, minute % 60))
-            repo.update(before.copy(startAt = start.at, dueAt = start.at + settings.eventMinutes * 60_000L, isAllDay = false, timeZone = start.timeZone))
             if (repo.remindersOf(id).isEmpty()) repo.addReminder(id, 0)
             container.undo.offer("«${before.title}» — %02d:%02d".format(minute / 60, minute % 60)) { repo.update(before) }
         }
     }
 
-    fun applyShift(entry: CalendarEntry, moved: Task, scopeChoice: SeriesScope) {
-        val before = entry.task
+    fun applyShift(before: Task, occurrence: LocalDate, moved: Task, scopeChoice: SeriesScope) {
         scope.launch {
             if (before.isEvent && before.repeatRule != null) {
-                repo.saveEvent(moved, repo.remindersOf(before.id), before, entry.occurrence, scopeChoice)
+                repo.saveEvent(moved, repo.remindersOf(before.id), before, occurrence, scopeChoice)
+            } else if (before.hasRepeats) {
+                val undo = repo.moveOccurrence(before, occurrence, moved, scopeChoice)
+                container.undo.offer(if (scopeChoice == SeriesScope.ONE) "Перенесена только эта задача" else "Задачи перенесены") { undo() }
             } else {
                 repo.update(moved)
                 container.undo.offer(if (before.isEvent) "Событие перенесено" else "Задача перенесена") { repo.update(before) }
@@ -693,8 +702,8 @@ fun CalendarScreen(
                                                 onAddAt = { day, time -> addAt(day, time) },
                                                 onShift = { entry, s, e ->
                                                     val moved = entry.task.shifted(entry.occurrence, s, e)
-                                                    if (entry.task.isEvent && entry.task.repeatRule != null) pendingShift = PendingShift(entry, moved)
-                                                    else applyShift(entry, moved, SeriesScope.ALL)
+                                                    if (entry.task.hasRepeats) pendingShift = PendingShift(entry.task, entry.occurrence, moved)
+                                                    else applyShift(entry.task, entry.occurrence, moved, SeriesScope.ALL)
                                                 },
                                                 onToggleDone = vm::toggleDone,
                                                 onZoom = appSettings::setHourHeight,
@@ -769,9 +778,10 @@ fun CalendarScreen(
     }
     pendingShift?.let { p ->
         ScopeDialog(
-            title = "Перенести повторяющееся событие",
+            title = if (p.task.isEvent) "Перенести повторяющееся событие" else "Перенести повторяющуюся задачу",
             scopes = SeriesScope.entries,
-            onPick = { s -> pendingShift = null; applyShift(p.entry, p.moved, s) },
+            onPick = { s -> pendingShift = null; applyShift(p.task, p.occurrence, p.moved, s) },
+            forTask = !p.task.isEvent,
             onDismiss = { pendingShift = null },
         )
     }

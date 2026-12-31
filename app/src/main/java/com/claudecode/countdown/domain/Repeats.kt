@@ -12,9 +12,11 @@ private fun Task.zone(): ZoneId = timeZone?.let { runCatching { ZoneId.of(it) }.
 
 /**
  * The same task moved to its next occurrence, or null when the series is over.
- * Keeps the time of day in the task's own zone; startAt shifts by the same amount as dueAt.
+ * Keeps the time of day in the task's own zone; startAt shifts by the same amount as dueAt. Days taken
+ * out of the series (moved on their own, see [editSeries]) are passed over. Without [catchUp] an
+ * overdue series goes just one step on, even if that is in the past too.
  */
-fun Task.nextOccurrence(completedAt: Long): Task? {
+fun Task.nextOccurrence(completedAt: Long, catchUp: Boolean = true): Task? {
     val rule = RepeatRule.parse(repeatRule) ?: return null
     val due = dueAt ?: return null
     val zone = zone()
@@ -26,7 +28,8 @@ fun Task.nextOccurrence(completedAt: Long): Task? {
     var nextRule = rule.advanced()
     // Catch up an overdue series so completing it lands in the future, like TickTick.
     val today = LocalDate.now(zone)
-    while (repeatFrom == RepeatFrom.DUE && nextDate.isBefore(today)) {
+    val skipped = skippedDays()
+    while ((catchUp && repeatFrom == RepeatFrom.DUE && nextDate.isBefore(today)) || nextDate in skipped) {
         nextDate = nextRule.nextAfter(nextDate) ?: return null
         nextRule = nextRule.advanced()
     }
@@ -36,6 +39,7 @@ fun Task.nextOccurrence(completedAt: Long): Task? {
         dueAt = nextDue,
         startAt = startAt?.plus(shift),
         repeatRule = nextRule.toRRule(),
+        exDates = skipped.filter { it > nextDate }.toSet().toExDates(),
     )
 }
 

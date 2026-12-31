@@ -2,9 +2,10 @@ import { expect, test } from "vitest";
 import { plusDays } from "../core/date";
 import { type Reminder, type Task, blank } from "../data/model";
 import { calendarEntries } from "./calendar";
-import { localTimeOf, timedDue } from "./dates";
+import { dueDay, localTimeOf, timedDue } from "./dates";
 import { reminderTrigger } from "./reminders";
 import { atOccurrence, deleteFromSeries, editSeries, shifted } from "./series";
+import { nextOccurrence } from "./tasks";
 
 /** The same checks as SeriesTest.kt in the app. */
 const monday = "2026-10-05";
@@ -112,4 +113,60 @@ test("a block can be as short as 5 minutes, not shorter", () => {
   expect(tooShort.dueAt! - tooShort.startAt!).toBe(5 * 60_000);
   // Any minute is kept as it is, not rounded to a quarter hour.
   expect(localTimeOf(shifted(master, monday, 7, 7).startAt!)).toBe(9 * 60 + 7);
+});
+
+/** A daily task: ticked off, so its row is the nearest occurrence. */
+const dailyTask = (rule = "FREQ=DAILY"): Task => ({ ...daily(rule), isEvent: 0 });
+
+test("moving the nearest task alone sends the series to the next day", () => {
+  const master = dailyTask();
+  const { save } = editSeries(master, monday, at(master, monday, 11, 12), "ONE", 1);
+  expect(save[0].id).toBe(master.id);
+  // Not on Monday any more: in the lists the task must not stand there twice.
+  expect(dueDay(save[0])).toBe(plusDays(monday, 1));
+  const shown = days(save);
+  expect(shown.get(monday)).toEqual([11]);
+  for (let i = 1; i <= 6; i++) expect(shown.get(plusDays(monday, i))).toEqual([9]);
+});
+
+test("moving a later task alone leaves the rest, and ticking passes over it", () => {
+  const master = dailyTask("FREQ=DAILY;COUNT=5");
+  const tuesday = plusDays(monday, 1);
+  const { save } = editSeries(master, tuesday, at(master, tuesday, 14, 15), "ONE", 1);
+  const shown = days(save);
+  expect(shown.size).toBe(5);
+  expect(shown.get(tuesday)).toEqual([14]);
+  const next = nextOccurrence(save[0], master.dueAt!, false)!;
+  expect(dueDay(next)).toBe(plusDays(monday, 2));
+  expect(next.repeatRule).toBe("FREQ=DAILY;COUNT=3");
+  expect(next.exDates).toBeNull();
+});
+
+test("moving the last task of a series alone ends it", () => {
+  const master = dailyTask("FREQ=DAILY;COUNT=1");
+  const { save } = editSeries(master, monday, at(master, monday, 11, 12), "ONE", 1);
+  expect(save).toHaveLength(1);
+  expect(save[0].id).toBe(master.id);
+  expect(save[0].repeatRule).toBeNull();
+});
+
+test("moving following or all tasks", () => {
+  const master = dailyTask();
+  const thursday = plusDays(monday, 3);
+  const following = days(editSeries(master, thursday, at(master, thursday, 18, 19), "FOLLOWING", 1).save);
+  expect(following.get(plusDays(monday, 2))).toEqual([9]);
+  expect(following.get(thursday)).toEqual([18]);
+  expect(following.get(plusDays(monday, 5))).toEqual([18]);
+  const all = days(editSeries(master, thursday, at(master, thursday, 18, 19), "ALL", 1).save);
+  expect([...all.values()]).toEqual(Array(7).fill([18]));
+});
+
+test("a weekly series moved to another day repeats on that day", () => {
+  const master = { ...dailyTask("FREQ=WEEKLY;BYDAY=MO"), exDates: "2026-10-19" };
+  const next = plusDays(monday, 7);
+  const [all] = editSeries(master, next, at(master, plusDays(next, 2), 9, 10), "ALL", 1).save;
+  expect(all.repeatRule).toBe("FREQ=WEEKLY;BYDAY=WE");
+  expect(all.exDates).toBe("2026-10-21");
+  const following = days(editSeries(master, next, at(master, plusDays(next, 2), 9, 10), "FOLLOWING", 1).save, plusDays(monday, 28));
+  expect([...following.keys()].sort()).toEqual([monday, "2026-10-14", "2026-10-28"]);
 });

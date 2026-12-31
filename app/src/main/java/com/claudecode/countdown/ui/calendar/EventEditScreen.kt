@@ -479,9 +479,9 @@ private fun FieldRow(icon: ImageVector, onClick: (() -> Unit)? = null, content: 
     }
 }
 
-/** Which occurrences a change or a deletion applies to. */
+/** Which occurrences a change or a deletion applies to; [forTask] says "задача" instead of "событие". */
 @Composable
-fun ScopeDialog(title: String, scopes: List<SeriesScope>, onPick: (SeriesScope) -> Unit, onDismiss: () -> Unit) {
+fun ScopeDialog(title: String, scopes: List<SeriesScope>, onPick: (SeriesScope) -> Unit, forTask: Boolean = false, onDismiss: () -> Unit) {
     var chosen by remember { mutableStateOf(scopes.first()) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -494,7 +494,7 @@ fun ScopeDialog(title: String, scopes: List<SeriesScope>, onPick: (SeriesScope) 
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         androidx.compose.material3.RadioButton(selected = chosen == s, onClick = { chosen = s })
-                        Text(s.label, style = MaterialTheme.typography.bodyLarge)
+                        Text(if (forTask) s.taskLabel else s.label, style = MaterialTheme.typography.bodyLarge)
                     }
                 }
             }

@@ -3,9 +3,9 @@ import {
   type LocalDate, dayOfWeek, formatTime, parseTime, parts, plusDays, plusMonths, plusWeeks, plusYears, previousOrSame, withDayOfMonth,
 } from "../core/date";
 import { type CalendarLayer, cssColor, PERSONAL_CALENDAR_ID, type Task, argbOf } from "../data/model";
-import { allDayDue, epochAt, nowMinute, timedDue } from "../domain/dates";
+import { allDayDue, dueDay, epochAt, nowMinute, timedDue } from "../domain/dates";
 import { type CalendarEntry, MINUTES_PER_DAY, calendarEntries, calendarRows, isVirtual, russianHolidays } from "../domain/calendar";
-import { type SeriesScope, SCOPES, shifted } from "../domain/series";
+import { type SeriesScope, SCOPES, TASK_SCOPES, atOccurrence, hasRepeats, shifted } from "../domain/series";
 import { durationMinutes, happens, isDone } from "../domain/tasks";
 import { Dialog, Swatches } from "./common";
 import { DEFAULT_HOUR_PX, EntryChip, MAX_HOUR_PX, MIN_HOUR_PX, TimeGrid, blockColors, entryEnd, entryTitle } from "./TimeGrid";
@@ -13,7 +13,7 @@ import { useData, useLocal, useNow, useToday } from "./context";
 import type { EventDraft } from "./EventEditor";
 import { CALENDAR_COLORS, MONTHS_NOM, PRIORITY_COLORS, WEEKDAYS_SHORT, formatDay, formatFullDate, monthTitle, periodTitle, reminderLabel } from "./format";
 import { Icon } from "./icons";
-import { ArrangePanel, TASK_DRAG } from "./ArrangePanel";
+import { ArrangePanel, FROM_CALENDAR, TASK_DRAG } from "./ArrangePanel";
 import { CalendarFile } from "./CalendarFile";
 import { SyncButton } from "./SyncButton";
 import { zoneChoices, zoneTitle } from "../domain/zones";
@@ -50,7 +50,7 @@ export function useCalendarSettings() {
 type Settings = ReturnType<typeof useCalendarSettings>;
 
 /** A block moved or stretched on the grid, waiting for "this one / following / all". */
-interface PendingShift { entry: CalendarEntry; start: number; end: number }
+interface PendingShift { id: string; occurrence: LocalDate; moved: Task }
 
 export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: {
   onOpen: (t: Task, occurrence?: string, anchor?: DOMRect) => void; onNewEvent: (d: EventDraft) => void; onMenu: () => void; onSearch: () => void;
@@ -212,12 +212,8 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
   /** A block dropped somewhere else or stretched: moved by [start] minutes, its end by [end]. */
   const onShift = (entry: CalendarEntry, start: number, end: number) => {
     const t = store.get("tasks", entry.task.id) ?? entry.task;
-    if (t.isEvent && t.repeatRule) {
-      setPending({ entry, start, end });
-      return;
-    }
-    if (entry.projected) {
-      toast({ text: "Это будущий повтор задачи: перенесите саму задачу" });
+    if (hasRepeats(t)) {
+      setPending({ id: t.id, occurrence: entry.occurrence, moved: shifted(t, entry.occurrence, start, end) });
       return;
     }
     const before = t;
@@ -243,10 +239,20 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
     actions.setDue(t, null, null);
     toast({ text: `«${t.title}» — без даты, в панели`, undo: () => actions.update({ ...before, updatedAt: store.get("tasks", t.id)?.updatedAt ?? before.updatedAt }) });
   };
-  /** A task dragged from the panel gets that time, keeping its length (half an hour when it has none), or that day. */
-  const dropTask = (taskId: string, day: LocalDate, minute: number | null) => {
+  /** A task dragged from the panel gets that time, keeping its length (half an hour when it has none), or that day. A repeating one asks which repeats move. */
+  const dropTask = (taskId: string, day: LocalDate, minute: number | null, occurrence?: LocalDate) => {
     const t = store.get("tasks", taskId);
     if (!t) return;
+    const from = occurrence || dueDay(t);
+    if (hasRepeats(t) && from) {
+      const due = minute == null ? allDayDue(day) : timedDue(day, minute);
+      const moved: Task = minute == null
+        ? { ...t, startAt: null, dueAt: due.at, isAllDay: 1, timeZone: due.timeZone }
+        : { ...t, startAt: due.at, dueAt: due.at + (durationMinutes(t) ?? 30) * 60_000, isAllDay: 0, timeZone: due.timeZone };
+      // Dropped back where it was: nothing to ask.
+      if (moved.dueAt !== atOccurrence(t, from).dueAt || moved.isAllDay !== t.isAllDay) setPending({ id: t.id, occurrence: from, moved });
+      return;
+    }
     const before = t;
     if (minute == null) actions.setDue(t, allDayDue(day), null);
     else actions.setDue(t, timedDue(day, minute), durationMinutes(t) ?? 30);
@@ -254,10 +260,16 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
   };
   const applyPending = (scope: SeriesScope) => {
     if (!pending) return;
-    const master = store.get("tasks", pending.entry.task.id) ?? pending.entry.task;
-    const reminders = actions.reminders(master.id).filter((r) => r.absoluteAt == null).map((r) => ({ offsetMinutes: r.offsetMinutes ?? 0, kind: r.kind }));
-    actions.saveEvent(shifted(master, pending.entry.occurrence, pending.start, pending.end), reminders, master, pending.entry.occurrence, scope);
+    const master = store.get("tasks", pending.id);
     setPending(null);
+    if (!master) return;
+    if (!master.isEvent) {
+      const undo = actions.moveOccurrence(master, pending.occurrence, pending.moved, scope);
+      toast({ text: scope === "ONE" ? "Перенесена только эта задача" : "Задачи перенесены", undo });
+      return;
+    }
+    const reminders = actions.reminders(master.id).filter((r) => r.absoluteAt == null).map((r) => ({ offsetMinutes: r.offsetMinutes ?? 0, kind: r.kind }));
+    actions.saveEvent(pending.moved, reminders, master, pending.occurrence, scope);
   };
 
   let days: LocalDate[] = [];
@@ -339,9 +351,9 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
         </Dialog>
       )}
       {pending && (
-        <Dialog title="Перенести повторяющееся событие" onClose={() => setPending(null)} actions={<button className="btn" onClick={() => setPending(null)}>Отмена</button>}>
+        <Dialog title={pending.moved.isEvent ? "Перенести повторяющееся событие" : "Перенести повторяющуюся задачу"} onClose={() => setPending(null)} actions={<button className="btn" onClick={() => setPending(null)}>Отмена</button>}>
           <div className="menu" style={{ position: "static", boxShadow: "none" }}>
-            {SCOPES.map((sc) => <button key={sc.key} onClick={() => applyPending(sc.key)}>{sc.label}</button>)}
+            {(pending.moved.isEvent ? SCOPES : TASK_SCOPES).map((sc) => <button key={sc.key} onClick={() => applyPending(sc.key)}>{sc.label}</button>)}
           </div>
         </Dialog>
       )}
@@ -511,7 +523,7 @@ function MonthGrid({ first, month, today, now, entries, colorOf, dimPast, onDay,
   first: LocalDate; month: number; today: LocalDate; now: number; entries: Map<LocalDate, CalendarEntry[]>; colorOf: (t: Task) => string; dimPast: boolean;
   onDay: (d: LocalDate) => void; onNew: (d: LocalDate, at: DOMRect) => void; onOpen: (e: CalendarEntry, at?: DOMRect) => void;
   onToggle: (e: CalendarEntry) => void; onMenu: (e: CalendarEntry, ev: React.MouseEvent) => void;
-  onDropTask: (taskId: string, day: LocalDate, minute: number | null) => void;
+  onDropTask: (taskId: string, day: LocalDate, minute: number | null, occurrence?: LocalDate) => void;
 }) {
   const cells = Array.from({ length: 42 }, (_, i) => plusDays(first, i));
   return (
@@ -524,7 +536,7 @@ function MonthGrid({ first, month, today, now, entries, colorOf, dimPast, onDay,
             onDragOver={(ev) => ev.dataTransfer.types.includes(TASK_DRAG) && ev.preventDefault()}
             onDrop={(ev) => {
               const id = ev.dataTransfer.getData(TASK_DRAG);
-              if (id) { ev.preventDefault(); onDropTask(id, d, null); }
+              if (id) { ev.preventDefault(); onDropTask(id, d, null, ev.dataTransfer.getData(FROM_CALENDAR)); }
             }}>
             <button className="num" onClick={(e) => { e.stopPropagation(); onDay(d); }}>{parts(d)[2]}</button>
             {list.slice(0, 4).map((e, i) => <EntryChip key={i} e={e} color={colorOf(e.task)} past={dimPast && entryEnd(e) < now} onOpen={onOpen} onToggle={onToggle} onMenu={onMenu} />)}

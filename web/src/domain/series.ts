@@ -1,12 +1,12 @@
 import { DateTime } from "luxon";
-import { type LocalDate, daysBetween, plusDays } from "../core/date";
+import { type DayOfWeek, type LocalDate, daysBetween, parts, plusDays } from "../core/date";
 import { advanced, nextAfter, parseRule, toRRule } from "../core/repeatRule";
 import { type Task, newId } from "../data/model";
 import { dueDay, zone } from "./dates";
-import { skippedDays } from "./tasks";
+import { nextOccurrence, skippedDays, toExDates } from "./tasks";
 import { DEFAULT_BLOCK_MINUTES, MIN_BLOCK_MINUTES } from "./calendar";
 
-/** Port of domain/Series.kt: which occurrences of a repeating event a change applies to, as Google Calendar asks. */
+/** Port of domain/Series.kt: which occurrences of a repeating event or task a change applies to, as Google Calendar asks. */
 export type SeriesScope = "ONE" | "FOLLOWING" | "ALL";
 
 export const SCOPES: { key: SeriesScope; label: string }[] = [
@@ -15,10 +15,15 @@ export const SCOPES: { key: SeriesScope; label: string }[] = [
   { key: "ALL", label: "Все события" },
 ];
 
-const toExDates = (days: Iterable<LocalDate>): string | null => {
-  const list = [...new Set(days)].sort();
-  return list.length ? list.join(",") : null;
-};
+/** The same for a task. */
+export const TASK_SCOPES: { key: SeriesScope; label: string }[] = [
+  { key: "ONE", label: "Только эту задачу" },
+  { key: "FOLLOWING", label: "Эту и последующие" },
+  { key: "ALL", label: "Все задачи" },
+];
+
+/** Whether a move has to ask which repeats it is for: a finished task has none left. */
+export const hasRepeats = (t: Task): boolean => t.repeatRule != null && t.dueAt != null && (!!t.isEvent || t.status === "OPEN");
 
 export const withSkipped = (t: Task, day: LocalDate): Task => ({ ...t, exDates: toExDates([...skippedDays(t), day]) });
 
@@ -74,6 +79,19 @@ export function shifted(t: Task, occurrence: LocalDate, startMinutes: number, en
   return { ...occ, startAt: due, dueAt: end };
 }
 
+/** The same rule for a series moved by [days]: its weekdays, day of the month and last day move along. */
+function movedRule(rrule: string | null, days: number, movedTo: LocalDate): string | null {
+  const r = parseRule(rrule);
+  if (!r || days === 0) return rrule;
+  const turn = (d: DayOfWeek) => ((((d - 1 + days) % 7) + 7) % 7) + 1 as DayOfWeek;
+  return toRRule({
+    ...r,
+    byDay: r.freq === "WEEKLY" ? r.byDay.map((w) => ({ ...w, day: turn(w.day) })).sort((a, b) => a.day - b.day) : r.byDay,
+    byMonthDay: r.byMonthDay != null && r.byMonthDay > 0 ? parts(movedTo)[2] : r.byMonthDay,
+    until: r.until != null ? plusDays(r.until, days) : null,
+  });
+}
+
 /** What one change of a series does: rows to store as they are now, and ids that go to the trash. */
 export interface SeriesChange { save: Task[]; delete: string[] }
 
@@ -82,6 +100,9 @@ export interface SeriesChange { save: Task[]; delete: string[] }
  * ONE takes it out of the series as an entry of its own; FOLLOWING ends the series the day before
  * and starts a new one from it; ALL changes the series, moving it by as many days as this
  * occurrence moved and giving it the new times.
+ *
+ * A task is ticked off and moves on, so its row is always the nearest occurrence: when ONE takes
+ * that one out, the series goes on to the next (and is over if there is none).
  */
 export function editSeries(master: Task, occurrence: LocalDate, edited: Task, scope: SeriesScope, now: number): SeriesChange {
   const first = dueDay(master);
@@ -90,34 +111,41 @@ export function editSeries(master: Task, occurrence: LocalDate, edited: Task, sc
   if (!repeats) effective = "ALL";
   else if (scope === "FOLLOWING" && occurrence <= first!) effective = "ALL";
   switch (effective) {
-    case "ONE":
+    case "ONE": {
+      const rest = master.isEvent || occurrence > first! ? withSkipped(master, occurrence) : nextOccurrence(master, master.dueAt!, false);
+      if (!rest) return { save: [{ ...edited, id: master.id, repeatRule: null, exDates: null }], delete: [] };
       return {
-        save: [
-          withSkipped(master, occurrence),
-          { ...edited, id: newId(), repeatRule: null, exDates: null, seriesId: master.id, createdAt: now, updatedAt: now },
-        ],
+        save: [rest, { ...edited, id: newId(), repeatRule: null, exDates: null, seriesId: master.id, createdAt: now, updatedAt: now }],
         delete: [],
       };
+    }
     case "ALL": {
       if (!repeats) return { save: [{ ...edited, id: master.id }], delete: [] };
       const editedDay = dueDay(edited);
       if (!editedDay) return { save: [{ ...edited, id: master.id }], delete: [] };
       // The series keeps its first day, moved by as many days as this occurrence moved.
       const moved = atOccurrence(edited, plusDays(editedDay, -daysBetween(first!, occurrence)));
+      const days = daysBetween(occurrence, editedDay);
       return {
-        save: [{ ...moved, id: master.id, exDates: master.exDates, seriesId: master.seriesId, createdAt: master.createdAt, updatedAt: master.updatedAt }],
+        save: [{
+          ...moved, id: master.id, seriesId: master.seriesId, createdAt: master.createdAt, updatedAt: master.updatedAt,
+          repeatRule: edited.repeatRule === master.repeatRule ? movedRule(master.repeatRule, days, editedDay) : edited.repeatRule,
+          exDates: toExDates([...skippedDays(master)].map((d) => plusDays(d, days))),
+        }],
         delete: [],
       };
     }
     case "FOLLOWING": {
       const [ended, rest] = splitSeries(master, occurrence);
       const sameRule = edited.repeatRule === master.repeatRule;
-      const skipped = [...skippedDays(master)].filter((d) => d >= occurrence);
+      const editedDay = dueDay(edited) ?? occurrence;
+      const days = daysBetween(occurrence, editedDay);
+      const skipped = [...skippedDays(master)].filter((d) => d >= occurrence).map((d) => plusDays(d, days));
       return {
         save: [
           ended,
           {
-            ...edited, id: newId(), repeatRule: sameRule ? rest : edited.repeatRule, exDates: toExDates(skipped), seriesId: null,
+            ...edited, id: newId(), repeatRule: sameRule ? movedRule(rest, days, editedDay) : edited.repeatRule, exDates: toExDates(skipped), seriesId: null,
             createdAt: now, updatedAt: now,
           },
         ],

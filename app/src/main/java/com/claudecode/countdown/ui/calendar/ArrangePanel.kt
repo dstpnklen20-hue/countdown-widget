@@ -56,6 +56,7 @@ import com.claudecode.countdown.data.db.Task
 import com.claudecode.countdown.data.db.TaskList
 import com.claudecode.countdown.domain.ArrangeBy
 import com.claudecode.countdown.domain.ArrangeGroup
+import java.time.LocalDate
 import com.claudecode.countdown.ui.PriorityCheckbox
 
 /** Label of the clip a task dragged out of the panel carries. */
@@ -72,14 +73,20 @@ internal fun DragAndDropEvent.carriesTask(): Boolean = label().let { it == TASK_
 internal fun DragAndDropEvent.taskId(): String? =
     toAndroidDragEvent().clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
 
-/** A tap opens, a long press picks the task up; [planned] when it already has a day. */
+/** The day of the dragged occurrence, when it was picked up in the calendar. */
+internal fun DragAndDropEvent.occurrence(): LocalDate? =
+    toAndroidDragEvent().clipData?.takeIf { it.itemCount > 1 }?.getItemAt(1)?.text?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+
+/** A tap opens, a long press picks the task up; [occurrence] is the day it already has in the calendar. */
 @OptIn(ExperimentalFoundationApi::class)
-internal fun Modifier.taskDragSource(id: String, planned: Boolean, onTap: () -> Unit): Modifier = dragAndDropSource {
+internal fun Modifier.taskDragSource(id: String, occurrence: LocalDate?, onTap: () -> Unit): Modifier = dragAndDropSource {
     detectTapGestures(
         onTap = { onTap() },
         onLongPress = {
-            val label = if (planned) PLANNED_CLIP_LABEL else TASK_CLIP_LABEL
-            startTransfer(DragAndDropTransferData(ClipData(label, arrayOf(ClipDescription.MIMETYPE_TEXT_PLAIN), ClipData.Item(id))))
+            val label = if (occurrence != null) PLANNED_CLIP_LABEL else TASK_CLIP_LABEL
+            val clip = ClipData(label, arrayOf(ClipDescription.MIMETYPE_TEXT_PLAIN), ClipData.Item(id))
+            if (occurrence != null) clip.addItem(ClipData.Item(occurrence.toString()))
+            startTransfer(DragAndDropTransferData(clip))
         },
     )
 }
@@ -211,7 +218,7 @@ private fun ArrangeRow(task: Task, actions: ArrangeActions) {
         Modifier
             .fillMaxWidth()
             .padding(bottom = 3.dp)
-            .taskDragSource(task.id, planned = false) { actions.onOpen(task.id) }
+            .taskDragSource(task.id, occurrence = null) { actions.onOpen(task.id) }
             .clip(RoundedCornerShape(6.dp))
             .background(MaterialTheme.colorScheme.surface)
             .background(color.copy(alpha = 0.28f))

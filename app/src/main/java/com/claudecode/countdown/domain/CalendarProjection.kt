@@ -55,7 +55,8 @@ fun calendarEntries(
             for (e in occurrenceEntries(task, occurrence, projected, zone)) if (e.date in start..end) out += e
         }
         val skipped = task.skippedDays()
-        if (day <= last && day !in skipped) add(day, projected = false)
+        // An open task always stands on its own day (the lists show it there too); only later repeats are skipped.
+        if (day <= last && (day !in skipped || !task.isEvent)) add(day, projected = false)
         if ((task.isDone && !task.isEvent) || task.repeatFrom == RepeatFrom.COMPLETION) continue
         var rule = RepeatRule.parse(task.repeatRule) ?: continue
         var current = day

@@ -44,6 +44,33 @@ test("a task one won't do leaves the lists, keeps its place in its own list and 
   expect(store.get("tasks", task.id)!.completedAt).toBeNull();
 });
 
+test("moving one repeat of a task takes its parts along, and undo puts the series back", () => {
+  const store = memory();
+  const actions = new Actions(store);
+  const at = (hour: number) => timedDue(today, hour * 60).at;
+  const task = actions.createTask({ title: "Зарядка", startAt: at(9), dueAt: at(10), repeatRule: "FREQ=DAILY" }, ["спорт"]);
+  actions.addReminder(task.id, 5);
+  actions.addChecklistItem(task.id, "Отжимания");
+  actions.updateChecklistItem({ ...actions.checklist(task.id)[0], checked: 1 });
+  actions.addSubtask(task, "Коврик");
+  const master = store.get("tasks", task.id)!;
+
+  const undo = actions.moveOccurrence(master, today, { ...master, startAt: at(11), dueAt: at(12) }, "ONE");
+  expect(dueDay(store.get("tasks", task.id)!)).toBe(plusDays(today, 1));
+  expect(actions.checklist(task.id)[0].checked).toBe(0);
+  const moved = store.live("tasks").find((t) => t.id !== task.id && !t.parentId)!;
+  expect([moved.dueAt, moved.repeatRule]).toEqual([at(12), null]);
+  expect(actions.reminders(moved.id).map((r) => r.offsetMinutes)).toEqual([5]);
+  expect(actions.tagNames(moved.id)).toEqual(["спорт"]);
+  expect(actions.checklist(moved.id)[0].checked).toBe(1);
+  expect(store.live("tasks").filter((t) => t.parentId === moved.id).map((t) => t.title)).toEqual(["Коврик"]);
+
+  undo();
+  expect(store.live("tasks").filter((t) => !t.parentId).map((t) => [t.id, t.dueAt])).toEqual([[task.id, at(10)]]);
+  expect(store.live("tasks").filter((t) => t.parentId)).toHaveLength(1);
+  expect(actions.checklist(task.id)[0].checked).toBe(1);
+});
+
 test("skipping one repeat of a task moves it on and records this one as not done", () => {
   const store = memory();
   const actions = new Actions(store);
