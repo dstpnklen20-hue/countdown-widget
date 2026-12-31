@@ -122,7 +122,8 @@ export function calendarEntries(tasks: Task[], start: LocalDate, end: LocalDate,
       for (const e of occurrenceEntries(t, occ, projected)) if (e.date >= start && e.date <= end) out.push(e);
     };
     const skipped = skippedDays(t);
-    if (day <= last && !skipped.has(day)) add(day, false);
+    // An open task always stands on its own day (the lists show it there too); only later repeats are skipped.
+    if (day <= last && (!skipped.has(day) || !t.isEvent)) add(day, false);
     if ((isDone(t) && !t.isEvent) || t.repeatFrom === "COMPLETION") continue;
     let r = parseRule(t.repeatRule);
     if (!r) continue;

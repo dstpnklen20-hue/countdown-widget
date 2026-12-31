@@ -2,7 +2,8 @@
 
 Android-приложение «Tik Tak» — клон TickTick, выросший из «Обратного отсчёта».
 Kotlin 2.0, Jetpack Compose, Room, Flow/ViewModel, ручной DI (`AppContainer`), Glance-виджеты.
-Статус на 2026-12-22: выпущен `build-67` и сайт — задача справа от списка на планшете (`ui/detail/TaskPane.kt`, от 1100 dp),
+Статус на 2026-12-27: выпущен `build-69` и сайт — три зоны задач в календаре, панель «Распланировать» (BACKLOG A16).
+Ранее `build-67` и сайт — задача справа от списка на планшете (`ui/detail/TaskPane.kt`, от 1100 dp),
 второй пояс и рабочие часы на сайте (`web/src/domain/zones.ts`). Ранее `build-65` — короткие блоки (15 минут) одной строкой посередине; ранее на сайте карточка нового события
 без рывка. Ранее `build-63` (BACKLOG A15: масштаб без шлейфов, событие сразу задачей, задача из календаря в панель). Ранее `build-61` — правки по снимкам TickTick (BACKLOG A14): бледное прошедшее, шаг 5 минут,
 компактная карточка сбоку, меню «⋯» задачи, значки списков, подзадачи с датой в календаре, Ctrl и Shift с мышью.
@@ -92,7 +93,8 @@ https://dstpnklen20-hue.github.io/countdown-widget/ . `tasks` = `main`.
   `EventDetails`, `CalendarSettings`, `CalendarSearch`, `ArrangePanel` — задачи без даты,
   группы в `domain/Arrange.kt`), `EventTime` и пикеры — `ui/EventEditor.kt`.
   v6: место, календарь (`calendars`, `CalendarLayer.PERSONAL_ID`), исключения серии (`exDates`, `seriesId`,
-  логика в `domain/Series.kt`: «только это / последующие / все»), `eventType`, `Reminder.kind` (будильник →
+  логика в `domain/Series.kt`: «только это / последующие / все»; у задач — так же, через
+  `TaskRepository.moveOccurrence`: строка задачи всегда ближайший повтор, поэтому «только эту» двигает серию на следующий), `eventType`, `Reminder.kind` (будильник →
   `reminders/AlarmActivity`). Праздники и дни рождения — не хранятся (`domain/Holidays.kt`, id `virtual:`).
   v7: `startZone/endZone` — пояса начала и конца события (`EventTime` хранит их). Пояс всего приложения —
   `AppZone.apply()` (TimeZone.setDefault): при смене пояса телефона Android его сбрасывает, поэтому

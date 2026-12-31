@@ -10,7 +10,7 @@ import { Icon } from "./icons";
 
 /** The type of a task carried by the mouse (also from the Kanban board). */
 export const TASK_DRAG = "text/x-tiktak-task";
-/** Set beside [TASK_DRAG] when the task comes from the calendar: the panel takes it back. */
+/** Set beside [TASK_DRAG] when the task comes from the calendar (the day of its occurrence): the panel takes it back. */
 export const FROM_CALENDAR = "text/x-tiktak-from-calendar";
 
 type GroupBy = "list" | "tag" | "priority";

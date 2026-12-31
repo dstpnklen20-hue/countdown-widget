@@ -163,6 +163,7 @@ class TaskRepository(
                     status = TaskStatus.DONE,
                     completedAt = at,
                     repeatRule = null,
+                    exDates = null,
                     displayMode = DisplayMode.NORMAL,
                     createdAt = at,
                     updatedAt = at,
@@ -456,6 +457,67 @@ class TaskRepository(
                 if (change.save.isNotEmpty()) tasks.get(master.id)?.let { now -> tasks.upsert(master.copy(updatedAt = stampAfter(now.updatedAt))) }
             }
             onChanged()
+        }
+    }
+
+    /**
+     * Moves the occurrence of the repeating task [master] due on [occurrence] to where [edited] has it,
+     * for [scope] (see [editSeries]). A row this creates is a task like the series: with its
+     * reminders, tags, checklist and subtasks. Returns how to undo it.
+     */
+    suspend fun moveOccurrence(master: Task, occurrence: LocalDate, edited: Task, scope: SeriesScope): suspend () -> Unit {
+        val created = mutableListOf<String>()
+        var ticked = emptyList<ChecklistItem>()
+        db.withTransaction {
+            // The nearest occurrence takes what is already ticked along; the series starts the next one afresh.
+            val nearest = scope == SeriesScope.ONE && occurrence == master.dueDay()
+            val change = editSeries(master, occurrence, edited, scope, now())
+            for (row in change.save) {
+                val stored = tasks.get(row.id)
+                tasks.upsert(row.copy(updatedAt = stampAfter(stored?.updatedAt ?: row.updatedAt)))
+                if (stored == null) {
+                    created += row.id
+                    copyParts(master.id, row.id, keepTicks = nearest)
+                }
+            }
+            // As with any task that gets a time: a reminder at that time.
+            val moved = change.save.last()
+            if (master.isAllDay && !moved.isAllDay && reminders.forTask(moved.id).isEmpty()) reminders.upsert(Reminder(taskId = moved.id, offsetMinutes = 0))
+            if (nearest && created.isNotEmpty()) {
+                ticked = checklist.forTask(master.id).filter { it.checked }
+                checklist.uncheckAll(master.id, now())
+            }
+        }
+        onChanged()
+        return {
+            val at = now()
+            db.withTransaction {
+                for (id in created) tasks.softDelete(id, at)
+                tasks.upsert(master.copy(updatedAt = stampAfter(tasks.get(master.id)?.updatedAt ?: master.updatedAt)))
+                for (item in ticked) checklist.upsert(item.copy(updatedAt = stampAfter(at)))
+            }
+            for (id in created) onClosed(id)
+            onChanged()
+        }
+    }
+
+    /** Gives the new task [to] the reminders, tags, checklist and subtasks of [from]; the dates of subtasks stay with the originals. */
+    private suspend fun copyParts(from: String, to: String, keepTicks: Boolean) {
+        setReminders(to, reminders.forTask(from).filter { it.absoluteAt == null }.map { it.spec() })
+        val tagIds = tags.linksFor(from).filter { !it.deleted }.map { it.tagId }
+        if (tagIds.isNotEmpty()) tags.setTaskTags(to, tagIds)
+        val at = now()
+        for (item in checklist.forTask(from)) {
+            checklist.upsert(item.copy(id = newId(), taskId = to, checked = item.checked && keepTicks, createdAt = at, updatedAt = at))
+        }
+        for (sub in tasks.idsWithSubtasks(from).mapNotNull { tasks.get(it) }.filter { it.parentId == from && !it.deleted }) {
+            tasks.upsert(
+                sub.copy(
+                    id = newId(), parentId = to, startAt = null, dueAt = null, isAllDay = false, timeZone = null, repeatRule = null, exDates = null,
+                    status = if (keepTicks) sub.status else TaskStatus.OPEN, completedAt = sub.completedAt.takeIf { keepTicks },
+                    createdAt = at, updatedAt = at,
+                )
+            )
         }
     }
 

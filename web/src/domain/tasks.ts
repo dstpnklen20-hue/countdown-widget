@@ -177,9 +177,11 @@ function taskZone(t: Task): string {
 
 /**
  * The same task moved to its next occurrence, or null when the series is over. Keeps the time of
- * day in the task's own zone; startAt shifts by the same amount as dueAt.
+ * day in the task's own zone; startAt shifts by the same amount as dueAt. Days taken out of the
+ * series (moved on their own, see editSeries) are passed over. Without [catchUp] an overdue series
+ * goes just one step on, even if that is in the past too.
  */
-export function nextOccurrence(t: Task, completedAt: number): Task | null {
+export function nextOccurrence(t: Task, completedAt: number, catchUp = true): Task | null {
   let r = parseRule(t.repeatRule);
   if (!r || t.dueAt == null) return null;
   const z = taskZone(t);
@@ -191,14 +193,19 @@ export function nextOccurrence(t: Task, completedAt: number): Task | null {
   r = advanced(r);
   // Catch up an overdue series so completing it lands in the future, like TickTick.
   const today = todayDate();
-  while (t.repeatFrom === "DUE" && nextDate < today) {
+  const skipped = skippedDays(t);
+  while ((catchUp && t.repeatFrom === "DUE" && nextDate < today) || skipped.has(nextDate)) {
     nextDate = nextAfter(r, nextDate);
     if (!nextDate) return null;
     r = advanced(r);
   }
   const nextDue = epochAt(nextDate, dueTime, z);
   const shift = nextDue - t.dueAt;
-  return { ...t, dueAt: nextDue, startAt: t.startAt != null ? t.startAt + shift : null, repeatRule: toRRule(r) };
+  const last = nextDate;
+  return {
+    ...t, dueAt: nextDue, startAt: t.startAt != null ? t.startAt + shift : null, repeatRule: toRRule(r),
+    exDates: toExDates([...skipped].filter((d) => d > last)),
+  };
 }
 
 export function repeatDescription(t: Task): string | null {
@@ -206,7 +213,13 @@ export function repeatDescription(t: Task): string | null {
   return r ? describe(r) : null;
 }
 
-/** Occurrences a repeating event skips (Series.kt). */
+/** The stored form of skipped days. */
+export const toExDates = (days: Iterable<LocalDate>): string | null => {
+  const list = [...new Set(days)].sort();
+  return list.length ? list.join(",") : null;
+};
+
+/** Occurrences a repeating event or task skips (Series.kt). */
 export function skippedDays(t: Task): Set<LocalDate> {
   return new Set((t.exDates ?? "").split(",").map((s) => s.trim()).filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s)));
 }

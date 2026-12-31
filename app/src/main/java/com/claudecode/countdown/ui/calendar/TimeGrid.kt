@@ -145,8 +145,11 @@ internal class GridActions(
     val onToggleDone: (Task) -> Unit,
     /** The pinch zoom settled on a new hour height (dp). */
     val onZoom: (Int) -> Unit,
-    /** A task was dropped on [day] at [minute] of the grid, or (null) on that day of the all-day strip. */
-    val onDropTask: ((taskId: String, day: LocalDate, minute: Int?) -> Unit)? = null,
+    /**
+     * A task was dropped on [day] at [minute] of the grid, or (null) on that day of the all-day strip;
+     * [occurrence] is the day it was picked up from, null when it comes from the panel.
+     */
+    val onDropTask: ((taskId: String, day: LocalDate, minute: Int?, occurrence: LocalDate?) -> Unit)? = null,
     /** A held task is at this point of the screen (null: let go); true when that is over the panel. */
     val onHold: (Offset?) -> Boolean = { false },
     /** A held task was let go over the panel. */
@@ -155,8 +158,8 @@ internal class GridActions(
     val onSwipe: (steps: Int) -> Unit = {},
 )
 
-/** A plain task (not an event, a countdown, a holiday or a future repeat): it can move between the zones. */
-private val CalendarEntry.isPlainTask: Boolean get() = !task.happens && !task.isVirtual && !projected
+/** A plain task (not an event, a countdown or a holiday): it can move between the zones. */
+private val CalendarEntry.isPlainTask: Boolean get() = !task.happens && !task.isVirtual
 
 /** Where a held block is: over the hours, the all-day strip or the panel of undated tasks. */
 private enum class Zone { GRID, ALL_DAY, PANEL }
@@ -380,7 +383,7 @@ internal fun TimeGrid(
                             val id = event.taskId() ?: return false
                             val left = stripBounds?.left ?: return false
                             val column = ((event.toAndroidDragEvent().x - left) / columnPxNow).toInt().coerceIn(0, shownNow.lastIndex)
-                            dropTask?.invoke(id, shownNow[column], null)
+                            dropTask?.invoke(id, shownNow[column], null, event.occurrence())
                             return true
                         }
                     }
@@ -446,7 +449,7 @@ internal fun TimeGrid(
                         dropAt = null
                         val id = event.taskId() ?: return false
                         val (day, minute) = at(event) ?: return false
-                        dropOnGrid?.invoke(id, day, minute)
+                        dropOnGrid?.invoke(id, day, minute, event.occurrence())
                         return true
                     }
                 }
@@ -537,7 +540,7 @@ internal fun TimeGrid(
                                                 if (commit && d != null && zone == Zone.PANEL) {
                                                     actions.onUnplan(d.entry.task.id)
                                                 } else if (commit && d != null && zone == Zone.ALL_DAY) {
-                                                    actions.onDropTask?.invoke(d.entry.task.id, days[(d.day + d.days).coerceIn(days.indices)], null)
+                                                    actions.onDropTask?.invoke(d.entry.task.id, days[(d.day + d.days).coerceIn(days.indices)], null, d.entry.occurrence)
                                                 } else if (commit && d != null) {
                                                     val minutes = d.snapped.toLong()
                                                     val shiftDays = d.days.toLong() * MINUTES_PER_DAY
@@ -739,8 +742,7 @@ private fun DayColumn(
                     .padding(horizontal = 1.dp, vertical = 1.dp)
                     .onGloballyPositioned { place[0] = it }
                     .then(
-                        // Projected repeats of tasks do not exist yet: nothing to move.
-                        if (entry.projected && !entry.task.happens) Modifier else Modifier.pointerInput(entry) {
+                        Modifier.pointerInput(entry) {
                             val edge = RESIZE_EDGE.toPx()
                             var lastStep = 0
                             var dyTotal = 0f
@@ -929,12 +931,13 @@ private fun AllDayChip(entry: CalendarEntry, now: Long, dimPast: Boolean, showCh
     val event = task.happens
     val scheme = MaterialTheme.colorScheme
     val past = dimPast && entryEnd(entry) < now
-    val check = showCheck && entry.isPlainTask
+    // A future repeat has nothing to tick yet.
+    val check = showCheck && entry.isPlainTask && !entry.projected
     Row(
         Modifier
             .fillMaxWidth()
             .then(
-                if (entry.isPlainTask && actions.onDropTask != null) Modifier.taskDragSource(task.id, planned = true) { actions.onOpen(entry) }
+                if (entry.isPlainTask && actions.onDropTask != null) Modifier.taskDragSource(task.id, entry.occurrence) { actions.onOpen(entry) }
                 else Modifier.clickable { actions.onOpen(entry) }
             )
             .heightIn(min = 20.dp)

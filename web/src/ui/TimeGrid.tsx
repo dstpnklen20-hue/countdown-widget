@@ -27,8 +27,8 @@ export const MAX_HOUR_PX = 160;
 /** The new event while its editor is open: drawn like an entry, not stored. */
 export const PREVIEW_ID = "virtual:preview";
 
-/** A plain task (not an event, a countdown, a holiday or a future repeat): it can go back to the panel. */
-export const canUnplan = (e: CalendarEntry) => !happens(e.task) && !isVirtual(e.task) && !e.projected && e.task.id !== PREVIEW_ID;
+/** A plain task (not an event, a countdown or a holiday): it can move between the hours, the all-day row and the panel. */
+export const canUnplan = (e: CalendarEntry) => !happens(e.task) && !isVirtual(e.task) && e.task.id !== PREVIEW_ID;
 
 /** The "Распланировать" panel under the pointer, if it is there. */
 const panelAt = (x: number, y: number) => (document.elementFromPoint(x, y) as HTMLElement | null)?.closest?.(".arrange") as HTMLElement | null;
@@ -82,7 +82,7 @@ export function EntryChip({ e, color, past, onOpen, onToggle, onMenu }: {
   const done = isDone(t) && !t.isEvent;
   return (
     <div role="button" tabIndex={0} draggable={canUnplan(e)}
-      onDragStart={(ev) => { ev.dataTransfer.setData(TASK_DRAG, t.id); ev.dataTransfer.setData(FROM_CALENDAR, "1"); ev.dataTransfer.effectAllowed = "move"; }}
+      onDragStart={(ev) => { ev.dataTransfer.setData(TASK_DRAG, t.id); ev.dataTransfer.setData(FROM_CALENDAR, e.occurrence); ev.dataTransfer.effectAllowed = "move"; }}
       className={`chip-entry ${past || done ? "past" : ""} ${t.eventType === "AWAY" ? "away" : ""} ${t.id === PREVIEW_ID ? "draft" : ""}`}
       style={blockColors(color, filled, !!past || done, 45)}
       onClick={(ev) => { ev.stopPropagation(); onOpen(e, ev.currentTarget.getBoundingClientRect()); }}
@@ -172,7 +172,7 @@ const DayColumn = memo(function DayColumn({ day, isToday, list, colorOf, dimPast
         const height = Math.max(((p.end - p.start) / 60) * hourPx, 18);
         // Too low for a line with paddings (15 minutes at the usual scale): one line in the middle, the time beside the title.
         const short = height < SHORT_PX;
-        const fixed = isVirtual(t) || (e.projected && !t.isEvent);
+        const fixed = isVirtual(t);
         const faded = !draft && (done || (dimPast && entryEnd(e) < now));
         return (
           <div key={`${t.id}:${e.occurrence}:${e.part}`} className={`block ${short ? "short" : ""} ${filled ? "" : "task"} ${faded ? "past" : ""} ${t.eventType === "AWAY" ? "away" : ""} ${draft ? "draft" : ""}`}
@@ -186,7 +186,7 @@ const DayColumn = memo(function DayColumn({ day, isToday, list, colorOf, dimPast
             onClick={(ev) => { ev.stopPropagation(); actions.open(e, ev.currentTarget.getBoundingClientRect()); }}
             onContextMenu={(ev) => actions.menu(e, ev)} title={t.title}>
             <div className="t">
-              {!filled && !fixed && <Check done={isDone(t)} wont={t.status === "WONT_DO"} priority={0} onToggle={() => actions.toggle(e)} />}
+              {!filled && !fixed && !e.projected && <Check done={isDone(t)} wont={t.status === "WONT_DO"} priority={0} onToggle={() => actions.toggle(e)} />}
               {t.repeatRule && !draft && <Icon name="repeat" size={11} />}
               <span>{entryTitle(e)}{short && <span className="at">{formatTime(e.start!)}</span>}</span>
             </div>
@@ -235,7 +235,8 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
   /** A block dragged with Ctrl: a copy, [minutes] from it. */
   onCopy: (e: CalendarEntry, minutes: number) => void;
   /** A task dragged from the panel: to a time of [day], or (null) into its all-day row. */
-  onDropTask: (taskId: string, day: LocalDate, minute: number | null) => void;
+  /** [occurrence] is the day the task was picked up from; empty when it comes from the panel. */
+  onDropTask: (taskId: string, day: LocalDate, minute: number | null, occurrence?: LocalDate) => void;
   /** A task block dropped on the "Распланировать" panel: it loses its date. */
   onUnplan: (taskId: string) => void;
 }) {
@@ -321,7 +322,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
       const onPanel = drag.moved && drag.mode === "move" && !!panelAt(e.clientX, e.clientY);
       const onAllDay = drag.moved && drag.mode === "move" && canUnplan(drag.entry) && !copyKey(e) && !!allDayAt(e.clientX, e.clientY);
       if (onPanel && canUnplan(drag.entry)) onUnplan(drag.entry.task.id);
-      else if (onAllDay) onDropTask(drag.entry.task.id, days[index + drag.dDay], null);
+      else if (onAllDay) onDropTask(drag.entry.task.id, days[index + drag.dDay], null, drag.entry.occurrence);
       else if (!onPanel && drag.moved && shift !== 0) {
         if (drag.mode === "move" && copyKey(e)) onCopy(drag.entry, shift);
         else onShift(drag.entry, drag.mode === "move" ? shift : 0, shift);
@@ -380,7 +381,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
     press: (e, entry, mode) => {
       // A press on a block is never a press on the empty column under it, even when the block can't be moved.
       e.stopPropagation();
-      if (isVirtual(entry.task) || e.button !== 0 || (entry.projected && !entry.task.isEvent)) return;
+      if (isVirtual(entry.task) || e.button !== 0) return;
       if ((e.target as HTMLElement).closest(".check")) return;
       const begin = () => {
         if (e.pointerType !== "mouse") {
@@ -427,7 +428,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
       if (!id) return;
       ev.preventDefault();
       setDropAt(null);
-      onDropTask(id, day, minuteAt(ev.clientY, stepOf(ev)));
+      onDropTask(id, day, minuteAt(ev.clientY, stepOf(ev)), ev.dataTransfer.getData(FROM_CALENDAR));
     },
   };
   const actions = useMemo<BlockActions>(() => ({
@@ -450,7 +451,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
     if (!id) return;
     ev.preventDefault();
     setDropAt(null);
-    onDropTask(id, day, null);
+    onDropTask(id, day, null, ev.dataTransfer.getData(FROM_CALENDAR));
   };
   const overAllDay = (ev: React.DragEvent) => {
     if (!ev.dataTransfer.types.includes(TASK_DRAG)) return;

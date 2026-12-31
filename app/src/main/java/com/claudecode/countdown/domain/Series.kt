@@ -2,6 +2,7 @@ package com.claudecode.countdown.domain
 
 import com.claudecode.countdown.data.db.Task
 import com.claudecode.countdown.data.db.newId
+import com.claudecode.tiktak.core.Freq
 import com.claudecode.tiktak.core.RepeatRule
 import java.time.Instant
 import java.time.LocalDate
@@ -9,18 +10,21 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 
-/** Which occurrences of a repeating event a change or a deletion applies to, as Google Calendar asks. */
-enum class SeriesScope(val label: String) {
-    ONE("Только это событие"),
-    FOLLOWING("Это и последующие"),
-    ALL("Все события"),
+/** Which occurrences of a repeating event or task a change or a deletion applies to, as Google Calendar asks. */
+enum class SeriesScope(val label: String, val taskLabel: String) {
+    ONE("Только это событие", "Только эту задачу"),
+    FOLLOWING("Это и последующие", "Эту и последующие"),
+    ALL("Все события", "Все задачи"),
 }
+
+/** Whether a move has to ask which repeats it is for: a finished task has none left. */
+val Task.hasRepeats: Boolean get() = repeatRule != null && dueAt != null && (isEvent || !isDone)
 
 /** Days a repeating entry skips (see [Task.exDates]). */
 fun Task.skippedDays(): Set<LocalDate> =
     exDates?.split(',')?.mapNotNull { runCatching { LocalDate.parse(it.trim()) }.getOrNull() }?.toSet().orEmpty()
 
-private fun Set<LocalDate>.toExDates(): String? = if (isEmpty()) null else sorted().joinToString(",")
+internal fun Set<LocalDate>.toExDates(): String? = if (isEmpty()) null else sorted().joinToString(",")
 
 fun Task.withSkipped(day: LocalDate): Task = copy(exDates = (skippedDays() + day).toExDates())
 
@@ -78,6 +82,16 @@ fun Task.shifted(occurrence: LocalDate, startMinutes: Long, endMinutes: Long, zo
     }
 }
 
+/** The same rule for a series moved by [days]: its weekdays, day of the month and last day move along. */
+private fun movedRule(rrule: String?, days: Long, movedTo: LocalDate): String? {
+    val rule = RepeatRule.parse(rrule)?.takeIf { days != 0L } ?: return rrule
+    return rule.copy(
+        byDay = if (rule.freq == Freq.WEEKLY) rule.byDay.map { it.copy(day = it.day.plus(days)) }.sortedBy { it.day } else rule.byDay,
+        byMonthDay = rule.byMonthDay?.let { if (it > 0) movedTo.dayOfMonth else it },
+        until = rule.until?.plusDays(days),
+    ).toRRule()
+}
+
 /** What one change of a series does: rows to store as they are now, and rows that go to the trash. */
 data class SeriesChange(val save: List<Task>, val delete: List<String> = emptyList())
 
@@ -86,6 +100,9 @@ data class SeriesChange(val save: List<Task>, val delete: List<String> = emptyLi
  * ONE takes it out of the series as an entry of its own; FOLLOWING ends the series the day before
  * and starts a new one from it; ALL changes the series, moving it by as many days as this
  * occurrence moved and giving it the new times.
+ *
+ * A task is ticked off and moves on, so its row is always the nearest occurrence: when ONE takes
+ * that one out, the series goes on to the next (and is over if there is none).
  */
 fun editSeries(master: Task, occurrence: LocalDate, edited: Task, scope: SeriesScope, now: Long, zone: ZoneId = ZoneId.systemDefault()): SeriesChange {
     val first = master.dueDay(zone)
@@ -96,24 +113,32 @@ fun editSeries(master: Task, occurrence: LocalDate, edited: Task, scope: SeriesS
         else -> scope
     }
     return when (effective) {
-        SeriesScope.ONE -> SeriesChange(
-            listOf(
-                master.withSkipped(occurrence),
-                edited.copy(
-                    id = newId(), repeatRule = null, exDates = null, seriesId = master.id,
-                    createdAt = now, updatedAt = now,
-                ),
+        SeriesScope.ONE -> {
+            val rest = if (master.isEvent || occurrence > first!!) master.withSkipped(occurrence)
+            else master.nextOccurrence(master.dueAt!!, catchUp = false)
+                ?: return SeriesChange(listOf(edited.copy(id = master.id, repeatRule = null, exDates = null)))
+            SeriesChange(
+                listOf(
+                    rest,
+                    edited.copy(
+                        id = newId(), repeatRule = null, exDates = null, seriesId = master.id,
+                        createdAt = now, updatedAt = now,
+                    ),
+                )
             )
-        )
+        }
         SeriesScope.ALL -> {
             if (!repeats) return SeriesChange(listOf(edited.copy(id = master.id)))
             // The series keeps its first day, moved by as many days as this occurrence moved.
             val editedDay = edited.dueDay(zone) ?: return SeriesChange(listOf(edited.copy(id = master.id)))
             val moved = edited.atOccurrence(editedDay.minusDays(ChronoUnit.DAYS.between(first!!, occurrence)), zone)
+            val days = ChronoUnit.DAYS.between(occurrence, editedDay)
             SeriesChange(
                 listOf(
                     moved.copy(
-                        id = master.id, exDates = master.exDates, seriesId = master.seriesId,
+                        id = master.id, seriesId = master.seriesId,
+                        repeatRule = if (edited.repeatRule == master.repeatRule) movedRule(master.repeatRule, days, editedDay) else edited.repeatRule,
+                        exDates = master.skippedDays().map { it.plusDays(days) }.toSet().toExDates(),
                         createdAt = master.createdAt, updatedAt = master.updatedAt,
                     )
                 )
@@ -122,13 +147,15 @@ fun editSeries(master: Task, occurrence: LocalDate, edited: Task, scope: SeriesS
         SeriesScope.FOLLOWING -> {
             val (ended, rest) = splitSeries(master, occurrence, zone)
             val sameRule = edited.repeatRule == master.repeatRule
-            val skipped = master.skippedDays().filter { it >= occurrence }.toSet()
+            val editedDay = edited.dueDay(zone) ?: occurrence
+            val days = ChronoUnit.DAYS.between(occurrence, editedDay)
+            val skipped = master.skippedDays().filter { it >= occurrence }.map { it.plusDays(days) }.toSet()
             SeriesChange(
                 listOf(
                     ended,
                     edited.copy(
                         id = newId(),
-                        repeatRule = if (sameRule) rest else edited.repeatRule,
+                        repeatRule = if (sameRule) movedRule(rest, days, editedDay) else edited.repeatRule,
                         exDates = skipped.toExDates(),
                         seriesId = null,
                         createdAt = now,
