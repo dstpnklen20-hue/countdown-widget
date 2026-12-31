@@ -87,8 +87,11 @@ class RowStore(private val db: AppDatabase) {
      * Last write wins: a row is stored when this device doesn't have it or has an older version.
      * Habit check-ins are unique per habit and day, so two devices can create competing rows for
      * the same day; the newer one wins and the loser is reported in [MergeResult.superseded].
+     *
+     * With [base] a row edited here since the server's last known version is merged with the incoming
+     * one field by field (see [mergeRows]) and stamped anew, so the result goes to the server.
      */
-    fun merge(table: SyncTable, incoming: List<JSONObject>): MergeResult {
+    fun merge(table: SyncTable, incoming: List<JSONObject>, base: SyncBase? = null, clock: () -> Long = System::currentTimeMillis): MergeResult {
         if (incoming.isEmpty()) return MergeResult(0, emptyList())
         val arrived = mutableListOf<String>()
         val known = columnsOf(table)
@@ -104,6 +107,21 @@ class RowStore(private val db: AppDatabase) {
                 val local = sql.query("SELECT updatedAt FROM `${table.table}` WHERE $where", keyArgs).use { c ->
                     if (c.moveToFirst()) c.getLong(0) else null
                 }
+                val before = if (local != null && local != updatedAt) base?.get(table, table.idOf(row)) else null
+                val seen = before?.optLong("updatedAt") ?: Long.MAX_VALUE
+                if (before != null && local!! > seen && updatedAt > seen) {
+                    val mine = sql.query("SELECT * FROM `${table.table}` WHERE $where", keyArgs).use { c -> c.moveToFirst(); c.toJson() }
+                    val goal = if (table == SyncTable.CHECKINS) goalOf(sql, row.optString("habitId")) else 0
+                    val merged = mergeRows(table, before, mine, row, maxOf(clock(), maxOf(local, updatedAt) + 1), goal)
+                    if (!sameRow(merged, row)) {
+                        if (local > updatedAt && sameRow(merged, mine)) continue
+                        if (table == SyncTable.CHECKINS && !resolveCheckIn(sql, merged, superseded)) continue
+                        sql.insert("`${table.table}`", SQLiteDatabase.CONFLICT_REPLACE, merged.toValues(known))
+                        changed++
+                        continue
+                    }
+                    // Nothing of its own left here: the incoming row as it is, even if stamped earlier.
+                } else
                 if (local != null && local >= updatedAt) continue
                 if (table == SyncTable.CHECKINS && !resolveCheckIn(sql, row, superseded)) continue
                 sql.insert("`${table.table}`", SQLiteDatabase.CONFLICT_REPLACE, row.toValues(known))
@@ -111,8 +129,12 @@ class RowStore(private val db: AppDatabase) {
                 changed++
             }
         }
+        base?.put(table, incoming.filter { row -> table.key.all { row.has(it) && !row.isNull(it) } })
         return MergeResult(changed, superseded, arrived)
     }
+
+    private fun goalOf(sql: SupportSQLiteDatabase, habitId: String): Long =
+        sql.query("SELECT goal FROM habits WHERE id = ?", arrayOf(habitId)).use { c -> if (c.moveToFirst()) c.getLong(0) else 0 }
 
     /** Returns false when a newer local check-in for the same habit and day keeps its place. */
     private fun resolveCheckIn(

@@ -19,6 +19,7 @@ import com.claudecode.countdown.domain.TaskSort
 import com.claudecode.countdown.domain.groupTasks
 import com.claudecode.countdown.domain.matches
 import com.claudecode.countdown.domain.today
+import com.claudecode.countdown.domain.withHome
 import com.claudecode.countdown.ui.UndoBus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -35,6 +36,8 @@ import java.time.LocalDate
 
 data class Snapshot(
     val tasks: List<Task> = emptyList(),
+    /** Subtasks with a date of their own: in the calendar and in the lists chosen by the day. */
+    val datedSubtasks: List<Task> = emptyList(),
     val tagsByTask: Map<String, List<TaskTagName>> = emptyMap(),
     val checklist: Map<String, Progress> = emptyMap(),
     val subtasks: Map<String, Progress> = emptyMap(),
@@ -59,7 +62,7 @@ data class Snapshot(
     private val filterCache = java.util.concurrent.ConcurrentHashMap<TaskFilter, List<Task>>()
 
     fun filtered(filter: TaskFilter): List<Task> = filterCache.getOrPut(filter) {
-        tasks.filter { matches(filter, it, tagIdsByTask[it.id].orEmpty(), today) }
+        (if (filter.isDateBased) tasks + datedSubtasks else tasks).filter { matches(filter, it, tagIdsByTask[it.id].orEmpty(), today) }
     }
 
     fun groups(filter: TaskFilter, sort: TaskSort = TaskSort.DATE): List<TaskGroup> =
@@ -107,12 +110,13 @@ class TasksViewModel(
     }
 
     val snapshot: StateFlow<Snapshot> = combine(
-        repo.observeTopLevel(), repo.observeTaskTags(), progress, structure, combine(minuteClock, zone) { t, _ -> t },
-    ) { tasks, taskTags, (checklist, subtasks), st, clock ->
+        combine(repo.observeTopLevel(), repo.observeDatedSubtasks(), ::Pair), repo.observeTaskTags(), progress, structure, combine(minuteClock, zone) { t, _ -> t },
+    ) { (tasks, dated), taskTags, (checklist, subtasks), st, clock ->
         val lists = st.lists
         val listIds = lists.mapTo(HashSet()) { it.id }
         Snapshot(
-            tasks = tasks.filter { it.listId in listIds },
+            tasks = tasks.withHome(listIds),
+            datedSubtasks = dated.withHome(listIds),
             tagsByTask = taskTags.groupBy { it.taskId },
             checklist = checklist,
             subtasks = subtasks,
@@ -168,6 +172,9 @@ class TasksViewModel(
     fun deleteSection(section: Section) = viewModelScope.launch { repo.deleteSection(section) }
     fun moveToSection(task: Task, sectionId: String?) = viewModelScope.launch { repo.update(task.copy(sectionId = sectionId)) }
     fun setPriority(task: Task, priority: Int) = viewModelScope.launch { repo.update(task.copy(priority = priority)) }
+
+    /** What else the search finds a task by: its checklist, by task. */
+    val checklistTexts: Flow<Map<String, String>> = repo.observeChecklistTexts()
 
     /** A new event or task from the calendar; [remind] adds an "at the time" reminder. */
     fun createEntry(task: Task, remind: Boolean) = viewModelScope.launch {

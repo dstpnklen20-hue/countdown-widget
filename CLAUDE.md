@@ -110,8 +110,8 @@ https://dstpnklen20-hue.github.io/countdown-widget/ . `tasks` = `main`.
   (`barLayout`), сортировка по спискам, картинка пустого списка. Тема — в `ThemeManager` (у виджетов
   может быть своя: `Target.WIDGETS`); после смены темы вызывать `container.refreshAllWidgets()`.
 - `data/sync/`: `RowStore` (строки любой таблицы как JSON, слияние «новее побеждает»), `Backup` (файл),
-  `SyncEngine` (отправить изменения с `updatedAt` ≥ отметки − 10 с, забрать с сервера по `server_updated_at`
-  с перекрытием 60 с), `Supabase.kt` (HTTP: вход/обновление токена, таблица `sync_records`), `SyncManager`
+  `SyncEngine` (сначала забрать с сервера по `server_updated_at` с перекрытием 60 с и слить по полям — `Merge.kt`,
+  последняя версия сервера лежит в `sync_base.db`; потом отправить изменения с `updatedAt` ≥ отметки − 10 с), `Supabase.kt` (HTTP: вход/обновление токена, таблица `sync_records`), `SyncManager`
   (сессия в prefs `sync`, запуск через 4 с после записи в базу — следит сам через InvalidationTracker,
   при открытии и раз в час через WorkManager), `Dedupe.kt` (после pull объединяет копии одного и того же с разных
   устройств по содержимому; первая синхронизация версии — полная чистка). Сервер: `supabase/schema.sql`, проект `bjwpdcenqeckobvtpvwy`,
@@ -132,6 +132,15 @@ https://dstpnklen20-hue.github.io/countdown-widget/ . `tasks` = `main`.
   копия и неотправленное — в IndexedDB). Каждая запись — полная строка таблицы приложения: телефон
   заменяет строку целиком (`RowStore.merge`), поэтому правки начинаются с хранимой строки, новые — с `blank`
   в `data/model.ts`. **Новая колонка в приложении = добавить её в `model.ts` (тип и `blank`).**
+- Две правки одной записи сливаются по полям (`data/merge.ts` ↔ `data/sync/Merge.kt` в приложении): у неотправленной правки
+  хранится `base` — версия до неё. Даты, повтор и пояса берутся вместе с одной стороны. Неотправленное сразу пишется
+  в журнал localStorage (IndexedDB не успевает при перезагрузке).
+- «Отменить» возвращает только поля, которые меняло действие (`undoOf`); созданное действием убирается `takeBack`:
+  `deleted = 1, createdAt = 0` — такие записи не показывать в корзине (`inTrash`). Id выполненной копии повтора —
+  `nameUuid("done:<id>:<dueAt>")`, одинаковый на всех устройствах.
+- Окна и меню: `useEscape` (Esc закрывает верхнее), поля даты и времени — `DateField`/`TimeField` из `ui/common.tsx`
+  (обычный `input` отдаёт пустое значение посреди набора). «Назад» — `ui/back.ts`, таймер — `ui/focusTimer.ts` (вне экрана).
+- Списки берут задачи через `listRows`/`withHome` (`domain/tasks.ts`): подзадачи со сроком и задачи удалённых списков.
 - Правки ставят `stampAfter` (как в приложении); «Входящие» и «Личное» сайт создаёт, только если их нет,
   с отметкой 0 (`Actions.ensureBasics`, как `DatabaseSeeder`).
 - Ядро перенесено с тестами слово в слово: `web/src/core` ↔ `core/` (RepeatRule, RepeatText, QuickAddParser),

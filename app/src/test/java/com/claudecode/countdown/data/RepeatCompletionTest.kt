@@ -88,4 +88,49 @@ class RepeatCompletionTest {
         assertEquals(at(10), repo.get(task.id)!!.dueAt)
         assertEquals(true, repo.observeChecklist(task.id).first().single().checked)
     }
+
+    @Test
+    fun repeatGoesOnWithOpenSubtasksAndItsDoneCopyKeepsTagsAndTicks() = runBlocking {
+        val due = allDayDue(today())
+        val task = repo.create(Task(title = "Уборка", dueAt = due.at, isAllDay = true, timeZone = due.timeZone, repeatRule = "FREQ=DAILY"), listOf("дом"))
+        repo.addChecklistItem(task.id, "Пыль")
+        repo.updateChecklistItem(repo.observeChecklist(task.id).first().single().copy(checked = true))
+        val sub = repo.create(Task(title = "кухня", parentId = task.id))
+        repo.setDone(sub, true)
+        repo.setDone(repo.get(task.id)!!, true)
+
+        assertFalse(repo.get(sub.id)!!.isDone)
+        // The same id as the site and other phones give this occurrence.
+        val copyId = java.util.UUID.nameUUIDFromBytes("done:${task.id}:${due.at}".toByteArray()).toString()
+        assertEquals(TaskStatus.DONE, repo.get(copyId)!!.status)
+        assertEquals(true, repo.observeChecklist(copyId).first().single().checked)
+        assertEquals(listOf("дом"), db.tagDao().tagNamesFor(copyId))
+    }
+
+    @Test
+    fun quickAddKeepsRangesAndWhatItDoesNotKnow() = runBlocking {
+        val inbox = com.claudecode.countdown.domain.TaskFilter.Inbox
+        val tomorrow = today().plusDays(1)
+        suspend fun add(text: String) = repo.quickAdd(text, inbox, null, 0)
+        val meeting = add("завтра с 15 до 17 совещание")
+        assertEquals(listOf(timedDue(tomorrow, LocalTime.of(15, 0)).at, timedDue(tomorrow, LocalTime.of(17, 0)).at), listOf(meeting.startAt, meeting.dueAt))
+        assertEquals("Варить яйца 10 минут", add("Варить яйца 10 минут").title)
+        assertEquals("врач ~Нет", add("врач ~Нет").title)
+        // A list deleted meanwhile: the task goes to the Inbox, not into a list nobody sees.
+        val list = repo.createList("Дача", null, null)
+        repo.deleteList(list)
+        assertEquals("inbox", repo.quickAdd("Чемодан", com.claudecode.countdown.domain.TaskFilter.ListFilter(list.id), null, 0).listId)
+    }
+
+    @Test
+    fun aCopyHasTheSubtasksAndAnUndoneMoveLeavesNothingInTheTrash() = runBlocking {
+        val due = allDayDue(today())
+        val task = repo.create(Task(title = "Поездка", dueAt = due.at, isAllDay = true, timeZone = due.timeZone, repeatRule = "FREQ=DAILY"))
+        repo.create(Task(title = "Билеты", parentId = task.id))
+        val copy = repo.duplicate(task)
+        assertEquals(listOf("Билеты"), repo.observeSubtasks(copy.id).first().map { it.title })
+        val undo = repo.moveOccurrence(repo.get(task.id)!!, today(), task.copy(dueAt = allDayDue(today().plusDays(3)).at), SeriesScope.ONE)
+        undo()
+        assertEquals(emptyList<Task>(), repo.observeTrash().first())
+    }
 }

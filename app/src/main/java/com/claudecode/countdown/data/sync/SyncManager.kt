@@ -76,9 +76,13 @@ class SyncManager(
         override var pendingDeletes: Set<String>
             get() = prefs.getStringSet("pendingDeletes", emptySet()).orEmpty().toSet()
             set(v) { prefs.edit().putStringSet("pendingDeletes", v).apply() }
+        override var baseFilled: Boolean
+            get() = prefs.getBoolean("baseFilled", false)
+            set(v) { if (v != baseFilled) prefs.edit().putBoolean("baseFilled", v).apply() }
     }
 
-    private val engine = SyncEngine(store, SupabaseApi(::validSession), marks)
+    private val base = StoredBase(context)
+    private val engine = SyncEngine(store, SupabaseApi(::validSession), marks, base = base)
 
     init {
         // Any write to a synced table (from any screen, widget or receiver) schedules a push.
@@ -139,6 +143,7 @@ class SyncManager(
         // The one-off cleanup is only for devices that synced before merging existed: on a fresh
         // start it would also merge copies the user made on purpose.
         prefs.edit().clear().putBoolean(KEY_DEDUPED_ALL, true).commit()
+        withContext(Dispatchers.IO) { base.clear() }
         saveSession(session)
         _status.value = SyncStatus(email = session.email)
         schedulePeriodic()

@@ -98,7 +98,11 @@ object Ics {
         return Prop(head[0].uppercase(), params, line.substring(colon + 1))
     }
 
-    private fun unescape(s: String) = s.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
+    /** One pass over the pairs, so the "n" of "C:\new" (written with two backslashes) is not a line break. */
+    private fun unescape(s: String) = Regex("""\\([nN,;\\])""").replace(s) { m -> if (m.groupValues[1].lowercase() == "n") "\n" else m.groupValues[1] }
+
+    /** Our own files name an entry by its id. */
+    private val OWN_UID = Regex("""^([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})@tiktak$""")
 
     private class When(val at: Long, val allDay: Boolean, val date: LocalDate)
 
@@ -131,16 +135,17 @@ object Ics {
         fun one(name: String) = props.firstOrNull { it.name == name }
         val uid = one("UID")?.value ?: UUID.randomUUID().toString()
         val title = one("SUMMARY")?.value?.let(::unescape)?.trim().orEmpty().ifEmpty { "(Без названия)" }
-        val id = UUID.nameUUIDFromBytes("ics:$uid".toByteArray()).toString()
+        val id = OWN_UID.find(uid.trim())?.groupValues?.get(1)?.lowercase() ?: UUID.nameUUIDFromBytes("ics:$uid".toByteArray()).toString()
         val rule = one("RRULE")?.value?.let { RepeatRule.parse(it)?.toRRule() }
         val content = one("DESCRIPTION")?.value?.let(::unescape).orEmpty()
         val location = one("LOCATION")?.value?.let(::unescape)?.trim()?.ifEmpty { null }
         if (!event) {
             val due = one("DUE")?.let { parseWhen(it, zone) } ?: one("DTSTART")?.let { parseWhen(it, zone) }
             val done = one("STATUS")?.value == "COMPLETED"
+            val begin = if (one("DUE") != null) one("DTSTART")?.let { parseWhen(it, zone) }?.takeIf { due != null && it.at < due.at } else null
             return IcsItem(
                 Task(
-                    id = id, title = title, content = content, dueAt = due?.at, isAllDay = due?.allDay ?: false,
+                    id = id, title = title, content = content, startAt = begin?.at, dueAt = due?.at, isAllDay = due?.allDay ?: false,
                     timeZone = zone.id, repeatRule = rule, status = if (done) TaskStatus.DONE else TaskStatus.OPEN,
                     completedAt = if (done) System.currentTimeMillis() else null,
                 ),
@@ -221,6 +226,9 @@ object Ics {
                     line("DTEND:${utc(if (due > start) due else start + 30 * 60_000L)}")
                 }
             } else {
+                t.startAt?.takeIf { it < due }?.let { start ->
+                    line(if (t.isAllDay) "DTSTART;VALUE=DATE:${Instant.ofEpochMilli(start).atZone(zone).toLocalDate().format(DATE)}" else "DTSTART:${utc(start)}")
+                }
                 line(if (t.isAllDay) "DUE;VALUE=DATE:${(t.dueDay(zone) ?: LocalDate.now()).format(DATE)}" else "DUE:${utc(due)}")
                 line("STATUS:" + if (t.isDone) "COMPLETED" else "NEEDS-ACTION")
             }

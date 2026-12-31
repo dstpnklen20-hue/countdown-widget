@@ -22,7 +22,9 @@ import com.claudecode.countdown.domain.atOccurrence
 import com.claudecode.countdown.domain.deleteFromSeries
 import com.claudecode.countdown.domain.dueDay
 import com.claudecode.countdown.domain.editSeries
+import java.time.Duration
 import java.time.LocalDate
+import java.util.UUID
 import com.claudecode.countdown.domain.Due
 import com.claudecode.countdown.domain.TaskFilter
 import com.claudecode.countdown.domain.allDayDue
@@ -32,9 +34,11 @@ import com.claudecode.countdown.domain.nextOccurrence
 import com.claudecode.countdown.domain.parseQuickAdd
 import com.claudecode.countdown.domain.timedDue
 import com.claudecode.countdown.domain.today
+import com.claudecode.countdown.domain.withHome
 import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 
 /**
  * Single write path for tasks and their satellites. [onChanged] refreshes widgets and alarms
@@ -67,6 +71,8 @@ class TaskRepository(
     fun observeSubtasks(parentId: String) = tasks.observeSubtasks(parentId)
     fun observeSubtaskProgress() = tasks.observeSubtaskProgress()
     fun observeChecklist(taskId: String) = checklist.observeForTask(taskId)
+    fun observeChecklistTexts(): Flow<Map<String, String>> =
+        checklist.observeAll().map { items -> items.groupBy({ it.taskId }, { it.title }).mapValues { it.value.joinToString("\n") } }
     fun observeChecklistProgress() = checklist.observeProgress()
     fun observeTaskTags() = tags.observeTaskTags()
     fun observeTags() = tags.observeAll()
@@ -94,9 +100,11 @@ class TaskRepository(
      * otherwise tasks inherit list, tag or date from the view they are added in.
      */
     suspend fun quickAdd(text: String, filter: TaskFilter, pickedDue: Due?, pickedPriority: Int): Task {
-        val parsed = parseQuickAdd(text)
-        val listId = parsed.listName?.let { name -> lists.all().firstOrNull { it.name.equals(name, ignoreCase = true) || splitListName(it.name).text.equals(name, ignoreCase = true) }?.id }
-            ?: (filter as? TaskFilter.ListFilter)?.listId
+        val parsed = parseQuickAdd(text, lengthNeedsTime = true)
+        val allLists = lists.all()
+        val named = parsed.listName?.let { name -> allLists.firstOrNull { it.name.equals(name, ignoreCase = true) || splitListName(it.name).text.equals(name, ignoreCase = true) } }
+        val listId = named?.id
+            ?: (filter as? TaskFilter.ListFilter)?.listId?.takeIf { id -> allLists.any { it.id == id } }
             ?: TaskList.INBOX_ID
         val parsedDue = parsed.date?.let { d -> parsed.time?.let { timedDue(d, it) } ?: allDayDue(d) }
         val due = pickedDue ?: parsedDue ?: when (filter) {
@@ -104,13 +112,23 @@ class TaskRepository(
             TaskFilter.Tomorrow -> allDayDue(today().plusDays(1))
             else -> null
         }
+        // "с 15 до 17" or "2 часа": the task lasts from its start to its end. A date picked with the button wins.
+        val time = parsed.time
+        val length = when {
+            pickedDue != null || time == null -> null
+            parsed.endTime != null -> Math.floorMod(Duration.between(time, parsed.endTime).toMinutes(), 1440L).takeIf { it > 0 }
+            else -> parsed.durationMinutes?.toLong()?.takeIf { it < 1440 }
+        }
+        val lastDay = parsed.endDate.takeIf { pickedDue == null }
         val filterTag = (filter as? TaskFilter.TagFilter)?.let { tags.get(it.tagId)?.name }
         val created = create(
             Task(
-                title = parsed.title.ifBlank { text.trim() },
+                // A list there is no such: its name stays in the title rather than vanish.
+                title = listOfNotNull(parsed.title.ifBlank { null }, parsed.listName?.takeIf { named == null }?.let { "~$it" }).joinToString(" ").ifBlank { text.trim() },
                 listId = listId,
                 priority = if (pickedPriority != Priority.NONE) pickedPriority else parsed.priority ?: Priority.NONE,
-                dueAt = due?.at,
+                startAt = due?.at.takeIf { length != null || lastDay != null },
+                dueAt = if (lastDay != null) allDayDue(lastDay).at else due?.at?.plus((length ?: 0) * 60_000L),
                 isAllDay = due?.isAllDay ?: false,
                 timeZone = due?.timeZone,
                 repeatRule = parsed.repeat?.toRRule(),
@@ -123,14 +141,14 @@ class TaskRepository(
     }
 
     /** Open top-level tasks for today plus overdue ones, in list order. */
-    suspend fun todayTasks(): List<Task> = todayOf(tasks.topLevel(), lists.all())
+    suspend fun todayTasks(): List<Task> = todayOf(tasks.topLevel() + tasks.datedSubtasks(), lists.all())
 
-    fun observeTodayTasks(): Flow<List<Task>> = combine(tasks.observeTopLevel(), lists.observeAll(), ::todayOf)
+    fun observeTodayTasks(): Flow<List<Task>> = combine(observeCalendarTasks(), lists.observeAll(), ::todayOf)
 
     private fun todayOf(all: List<Task>, allLists: List<TaskList>): List<Task> {
         val listIds = allLists.mapTo(HashSet()) { it.id }
         val today = today()
-        val open = all.filter { it.listId in listIds && !it.isDone && matches(TaskFilter.Today, it, emptySet(), today) }
+        val open = all.withHome(listIds).filter { !it.isDone && matches(TaskFilter.Today, it, emptySet(), today) }
         return groupTasks(TaskFilter.Today, open, now(), today).flatMap { it.tasks }
     }
 
@@ -141,8 +159,9 @@ class TaskRepository(
     }
 
     /**
-     * Completing a repeating task keeps it open and moves it to the next occurrence; a completed
-     * copy is stored for history. The original id is kept so widgets and reminders follow the series.
+     * Completing a repeating task keeps it open and moves it to the next occurrence, its checklist
+     * and subtasks open again; a completed copy (with the tags and the checklist as they were) is
+     * stored for history. The original id is kept so widgets and reminders follow the series.
      */
     suspend fun setDone(task: Task, done: Boolean) {
         val at = now()
@@ -157,9 +176,12 @@ class TaskRepository(
             return
         }
         db.withTransaction {
+            // The copy's id says which occurrence it is, so one ticked off on two devices offline is one copy.
+            val known = UUID.nameUUIDFromBytes("done:${task.id}:${task.dueAt}".toByteArray()).toString()
+            val copyId = if (tasks.get(known)?.deleted == false) newId() else known
             tasks.upsert(
                 task.copy(
-                    id = newId(),
+                    id = copyId,
                     status = TaskStatus.DONE,
                     completedAt = at,
                     repeatRule = null,
@@ -169,8 +191,15 @@ class TaskRepository(
                     updatedAt = at,
                 )
             )
+            val tagIds = tags.linksFor(task.id).filter { !it.deleted }.map { it.tagId }
+            if (tagIds.isNotEmpty()) tags.setTaskTags(copyId, tagIds)
+            for (item in checklist.forTask(task.id)) {
+                val itemId = UUID.nameUUIDFromBytes("$copyId:${item.id}".toByteArray()).toString()
+                checklist.upsert(item.copy(id = itemId, taskId = copyId, createdAt = at, updatedAt = at))
+            }
             tasks.upsert(next.copy(updatedAt = maxOf(at, task.updatedAt + 1)))
             checklist.uncheckAll(task.id, at)
+            tasks.reopenSubtasks(task.id, at)
         }
         onChanged()
     }
@@ -492,7 +521,7 @@ class TaskRepository(
         return {
             val at = now()
             db.withTransaction {
-                for (id in created) tasks.softDelete(id, at)
+                for (id in created) tasks.takeBack(id, at)
                 tasks.upsert(master.copy(updatedAt = stampAfter(tasks.get(master.id)?.updatedAt ?: master.updatedAt)))
                 for (item in ticked) checklist.upsert(item.copy(updatedAt = stampAfter(at)))
             }
@@ -521,7 +550,7 @@ class TaskRepository(
         }
     }
 
-    /** A copy of the task (an event as it is on [occurrence] when given), with its reminders and tags. */
+    /** A copy of the task (an event as it is on [occurrence] when given), with its reminders, tags, checklist and subtasks. */
     suspend fun duplicate(task: Task, occurrence: LocalDate? = null): Task {
         val source = if (occurrence != null && task.repeatRule != null) task.atOccurrence(occurrence).copy(repeatRule = null, exDates = null) else task
         val at = now()
@@ -531,9 +560,8 @@ class TaskRepository(
         )
         db.withTransaction {
             tasks.upsert(copy)
+            copyParts(task.id, copy.id, keepTicks = false)
             setReminders(copy.id, reminders.forTask(task.id).map { it.spec() })
-            val tagIds = tags.linksFor(task.id).filter { !it.deleted }.map { it.tagId }
-            if (tagIds.isNotEmpty()) tags.setTaskTags(copy.id, tagIds)
         }
         onChanged()
         return copy

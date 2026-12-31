@@ -169,4 +169,54 @@ class QuickAddParserTest {
         assertEquals("купить хлеб", r.title)
         assertEquals(listOf("дом", "магазин"), r.tags)
     }
+
+    @Test
+    fun amountsAndPlacesAreNotDatesOrTimes() {
+        val milk = p("1.5 литра молока")
+        assertEquals("1.5 литра молока", milk.title)
+        assertNull(milk.date)
+        val door = p("Проверить в 2 подъезде домофон")
+        assertEquals("Проверить в 2 подъезде домофон", door.title)
+        assertNull(door.time)
+        assertEquals(LocalDate.of(2026, 12, 1), p("отчёт 1.12").date)
+        assertEquals(LocalDate.of(2027, 5, 1), p("к 1.5 отчёт").date)
+    }
+
+    @Test
+    fun aWordBeforeADateGoesWithIt() {
+        val gift = p("Подарок к 8 марта")
+        assertEquals("Подарок", gift.title)
+        assertEquals(LocalDate.of(2027, 3, 8), gift.date)
+    }
+
+    @Test
+    fun spansOfDays() {
+        val trip = p("Отпуск с 5 по 15 января")
+        assertEquals("Отпуск", trip.title)
+        assertEquals(LocalDate.of(2027, 1, 5), trip.date)
+        assertEquals(LocalDate.of(2027, 1, 15), trip.endDate)
+        val newYear = p("Поездка с 28 декабря по 3 января")
+        assertEquals(LocalDate.of(2026, 12, 28), newYear.date)
+        assertEquals(LocalDate.of(2027, 1, 3), newYear.endDate)
+        val weekend = p("в субботу и воскресенье дача")
+        assertEquals("дача", weekend.title)
+        assertEquals(LocalDate.of(2026, 10, 3), weekend.date)
+        assertEquals(LocalDate.of(2026, 10, 4), weekend.endDate)
+        assertNull(p("в субботу дача").endDate)
+    }
+
+    @Test
+    fun aLengthAloneCanStayInTheTitle() {
+        val eggs = parser.parse("Варить яйца 10 минут", lengthNeedsTime = true)
+        assertEquals("Варить яйца 10 минут", eggs.title)
+        assertNull(eggs.durationMinutes)
+        assertEquals(30, parser.parse("Созвон в 16 на полчаса", lengthNeedsTime = true).durationMinutes)
+    }
+
+    @Test
+    fun aRepeatWhoseTimeTodayHasPassedStartsWithTheNextOne() {
+        assertEquals(today.plusDays(1), p("каждый день в 8 зарядка").date)
+        assertEquals(today, p("каждый день в 18 прогулка").date)
+        assertEquals(LocalDate.of(2026, 10, 5), p("по понедельникам в 9 планёрка").date)
+    }
 }

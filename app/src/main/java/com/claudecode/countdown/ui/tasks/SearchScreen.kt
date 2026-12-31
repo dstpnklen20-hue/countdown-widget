@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.claudecode.countdown.domain.searchTasks
 import com.claudecode.countdown.ui.AppSnackbarHost
 import kotlinx.coroutines.android.awaitFrame
@@ -45,7 +46,12 @@ import kotlinx.coroutines.android.awaitFrame
 fun SearchScreen(vm: TasksViewModel, snapshot: Snapshot, onOpenTask: (String) -> Unit, onBack: (() -> Unit)?) {
     var query by rememberSaveable { mutableStateOf("") }
     val focus = remember { FocusRequester() }
-    val results = remember(snapshot.tasks, query) { searchTasks(snapshot.tasks, query) }
+    val checklists by vm.checklistTexts.collectAsStateWithLifecycle(emptyMap())
+    val results = remember(snapshot.tasks, snapshot.tagsByTask, checklists, query) {
+        searchTasks(snapshot.tasks, query) { t ->
+            snapshot.tagsByTask[t.id].orEmpty().joinToString(" ") { "#" + it.name } + "\n" + checklists[t.id].orEmpty()
+        }
+    }
     val scheme = MaterialTheme.colorScheme
 
     Scaffold(
@@ -85,7 +91,7 @@ fun SearchScreen(vm: TasksViewModel, snapshot: Snapshot, onOpenTask: (String) ->
         if (query.isBlank() || results.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                 Text(
-                    if (query.isBlank()) "Введите слово из названия или заметки" else "Ничего не найдено",
+                    if (query.isBlank()) "Введите слово из названия, заметки, пункта или #тег" else "Ничего не найдено",
                     color = scheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(32.dp),

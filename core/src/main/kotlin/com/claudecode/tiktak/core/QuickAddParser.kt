@@ -30,6 +30,8 @@ data class QuickAddResult(
     val endTime: LocalTime? = null,
     /** A length like "2 часа", "на полчаса", "for 45 min". */
     val durationMinutes: Int? = null,
+    /** Last day of a span of days: "с 5 по 15 января", "в субботу и воскресенье"; [date] is its first. */
+    val endDate: LocalDate? = null,
 )
 
 /**
@@ -53,7 +55,8 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
         }
     }
 
-    fun parse(input: String): QuickAddResult {
+    /** [lengthNeedsTime]: a length alone ("Варить яйца 10 минут") stays in the title: a task without a time has none. */
+    fun parse(input: String, lengthNeedsTime: Boolean = false): QuickAddResult {
         val s = Scan(" $input ")
         var date: LocalDate? = null
         var time: LocalTime? = null
@@ -76,18 +79,28 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
             date = d; time = t
         }
 
+        var endDate: LocalDate? = null
+        if (date == null) {
+            s.take(DATE_RANGE) { dateRange(it) != null }?.let { m -> dateRange(m)!!.let { (a, b) -> date = a; endDate = b } }
+        }
+
         // A range comes before single times, which would take its first half.
         var endTime: LocalTime? = null
         if (time == null) {
             (s.take(TIME_RANGE) { rangeOf(it) != null } ?: s.take(TIME_RANGE_COLON) { rangeOf(it) != null })
                 ?.let { m -> rangeOf(m)!!.let { (a, b) -> time = a; endTime = b } }
         }
-        if (date == null) date = parseDate(s)
+        if (date == null) {
+            val found = s.recognized.size
+            date = parseDate(s)
+            val words = s.recognized.getOrNull(found)
+            if (words != null && dayNamesIn(words).size == 2) endDate = date?.plusDays(1)
+        }
         val dateGiven = date != null
         if (time == null) time = parseTime(s)
-        val duration = if (endTime == null) parseDuration(s) else null
+        val duration = if (endTime == null && (time != null || !lengthNeedsTime)) parseDuration(s) else null
 
-        val repeatStart = repeat?.let { firstOccurrence(it) }
+        val repeatStart = repeat?.let { firstOccurrence(it, time) }
         val finalDate = when {
             date != null -> date
             repeatStart != null -> repeatStart
@@ -113,6 +126,7 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
             dateGiven = dateGiven,
             endTime = endTime,
             durationMinutes = duration,
+            endDate = endDate.takeIf { time == null },
         )
     }
 
@@ -174,12 +188,13 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
         }
     }
 
-    private fun firstOccurrence(rule: RepeatRule): LocalDate {
+    /** The first day of the repeat; when its time today has passed, the next one ("каждый день в 8", added at noon). */
+    private fun firstOccurrence(rule: RepeatRule, time: LocalTime?): LocalDate {
         val days = rule.byDay.map { it.day }
-        if (rule.freq == Freq.WEEKLY && days.isNotEmpty()) {
-            return days.map { today.with(TemporalAdjusters.nextOrSame(it)) }.min()
-        }
-        return today
+        val first = if (rule.freq == Freq.WEEKLY && days.isNotEmpty()) days.map { today.with(TemporalAdjusters.nextOrSame(it)) }.min() else today
+        if (first != today || time == null || time > now) return first
+        // A plain "каждый месяц" can start tomorrow: no day of the month was named.
+        return if (days.isNotEmpty()) rule.nextAfter(first) ?: first else first.plusDays(1)
     }
 
     // --- Relative "через 2 часа" / "in 3 days" ---
@@ -201,6 +216,25 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
 
     // --- Dates ---
 
+    /** "с 5 по 15 января": first and last day, or null when not dates in that order. */
+    private fun dateRange(m: MatchResult): Pair<LocalDate, LocalDate>? {
+        val g = m.groupValues
+        val last = validDate(g[3].toInt(), monthOf(g[4]), g[5]) ?: return null
+        val month = monthOf(g[2].ifEmpty { g[4] })
+        for (year in listOf(last.year, last.year - 1)) {
+            val first = runCatching { LocalDate.of(year, month, g[1].toInt()) }.getOrNull() ?: continue
+            if (first < last) return first to last
+        }
+        return null
+    }
+
+    /** "в субботу и воскресенье": the first of two days in a row, null for days apart. */
+    private fun pairOf(m: MatchResult): LocalDate? {
+        val a = dayNamesIn(m.groupValues[1]).firstOrNull() ?: return null
+        val b = dayNamesIn(m.groupValues[2]).firstOrNull()
+        return if (b == a.plus(1)) today.with(TemporalAdjusters.nextOrSame(a)) else null
+    }
+
     private fun parseDate(s: Scan): LocalDate? {
         s.take(DAY_AFTER_TOMORROW)?.let { return today.plusDays(2) }
         s.take(TOMORROW)?.let { return today.plusDays(1) }
@@ -210,6 +244,7 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
         s.take(NEXT_WEEKDAY)?.let { m ->
             dayNamesIn(m.groupValues[1]).firstOrNull()?.let { return today.with(TemporalAdjusters.next(it)) }
         }
+        s.take(WEEKDAY_PAIR) { pairOf(it) != null }?.let { return pairOf(it) }
         s.take(WEEKDAY) { dayNamesIn(it.value).isNotEmpty() }?.let { m ->
             return today.with(TemporalAdjusters.nextOrSame(dayNamesIn(m.value).first()))
         }
@@ -219,9 +254,8 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
         s.take(MONTH_DAY) { validDate(it.groupValues[2].toInt(), monthOf(it.groupValues[1]), it.groupValues[3]) != null }?.let { m ->
             return validDate(m.groupValues[2].toInt(), monthOf(m.groupValues[1]), m.groupValues[3])
         }
-        s.take(NUMERIC_DATE) { validDate(it.groupValues[1].toInt(), it.groupValues[2].toInt(), it.groupValues[3]) != null }?.let { m ->
-            return validDate(m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3])
-        }
+        fun numeric(m: MatchResult) = m.groupValues.let { g -> validDate(g[1].ifEmpty { g[3] }.toInt(), g[2].ifEmpty { g[4] }.toInt(), g[5]) }
+        s.take(NUMERIC_DATE) { numeric(it) != null }?.let { return numeric(it) }
         return null
     }
 
@@ -336,13 +370,22 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
         private val WEEKEND = rx("$L(в выходные|на выходных|this weekend|on the weekend)$R")
         private val NEXT_WEEKDAY = rx("$L(?:в\\s+|во\\s+)?(?:следующий|следующую|следующее|next)\\s+($DAY_ALT)$R")
         private val WEEKDAY = rx("$L(?:(?:в|во|on|this)\\s+($DAY_ALT)|($FULL_DAY_ALT))$R")
-        private val DAY_MONTH = rx("$L(\\d{1,2})\\s+($MONTH_ALT)\\.?(?:\\s+(\\d{4}))?$R")
+        /** "с 5 по 15 января", "с 28 декабря по 3 января 2027". */
+        private val DATE_RANGE = rx("$L(?:с|со|from)\\s+(\\d{1,2})(?:\\s+($MONTH_ALT)\\.?)?\\s*(?:по|до|to|-|–|—)\\s*(\\d{1,2})\\s+($MONTH_ALT)\\.?(?:\\s+(\\d{4}))?$R")
+        /** "в субботу и воскресенье". */
+        private val WEEKDAY_PAIR = rx("$L(?:в|во|on)\\s+($DAY_ALT)\\s*(?:и|and|-|–|—)\\s*(?:(?:в|во)\\s+)?($DAY_ALT)$R")
+        /** "к 8 марта": the word before the date goes with it. */
+        private const val BEFORE_DATE = "(?:(?:к|ко|до|на|by|until|on)\\s+)?"
+        private val DAY_MONTH = rx("$L$BEFORE_DATE(\\d{1,2})\\s+($MONTH_ALT)\\.?(?:\\s+(\\d{4}))?$R")
         private val MONTH_DAY = rx("$L($MONTH_ALT)\\.?\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?$R")
-        private val NUMERIC_DATE = rx("$L(\\d{1,2})[./](\\d{1,2})(?:[./](\\d{4}|\\d{2}))?(?![\\p{L}\\p{N}]|[.:/]\\d)")
+        /** "1.5 литра" is an amount: a one-digit month before a word is a date only after "к", "на"... or with a year. */
+        private val NUMERIC_DATE = rx("$L(?:(?:к|ко|до|на|by|until|on)\\s+(\\d{1,2})[./](\\d{1,2})|(\\d{1,2})[./](\\d{2}|\\d(?!\\s+\\p{L})))(?:[./](\\d{4}|\\d{2}))?(?![\\p{L}\\p{N}]|[.:/]\\d)")
 
         private val NOON = rx("$L(в полдень|at noon|noon)$R")
+        /** "в 2 подъезде", "к 5 кабинету", "в 2 раза": the number of a place or of times, not an hour. */
+        private const val NOT_PLACE = "(?!\\s+(?:раза|(?:подъезд|квартир|школ|класс|кабинет|магазин|корпус|дом|этаж|палат|больниц|поликлиник|аудитори|комнат|офис|экземпляр|окн|зал|отделени|вагон|ряд|групп|строк|пункт|част)(?:е|и|у|ю|ах|ях|ам|ям))(?![\\p{L}\\p{N}]))"
         // "в 2 часа дня": the word "часа" belongs to the time.
-        private val TIME_WITH_PREP = rx("$L(?:в|к|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2}))?(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?$R")
+        private val TIME_WITH_PREP = rx("$L(?:в|к|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2}))?$NOT_PLACE(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?$R")
         private const val SUFFIX = "(утра|дня|вечера|ночи|am|pm)"
         /** Six groups: start hour, minutes, suffix; end hour, minutes, suffix. */
         private val TIME_RANGE = rx("$L(?:с|from)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*$SUFFIX?\\s*(?:до|to|-|–|—)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*$SUFFIX?$R")

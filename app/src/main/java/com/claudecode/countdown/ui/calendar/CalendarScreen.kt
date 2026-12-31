@@ -295,11 +295,7 @@ fun CalendarScreen(
     // Which calendars and kinds are shown (the side menu).
     val calendarColors = remember(calendars) { calendars.associate { it.id to it.color } }
     // The top level plus subtasks with a date of their own.
-    val datedSubtasks by remember(repo) { repo.observeDatedSubtasks() }.collectAsStateWithLifecycle(emptyList())
-    val shownTasks = remember(snapshot.tasks, datedSubtasks, snapshot.lists) {
-        val lists = snapshot.lists.mapTo(HashSet()) { it.id }
-        snapshot.tasks + datedSubtasks.filter { it.listId in lists }
-    }
+    val shownTasks = remember(snapshot.tasks, snapshot.datedSubtasks) { snapshot.tasks + snapshot.datedSubtasks }
     // Open tasks whose day has passed: shown on today, marked overdue.
     val overdueIds = remember(shownTasks, today) {
         shownTasks.filter { !it.happens && !it.isDone && it.dueDay()?.let { d -> d < today } == true }.mapTo(HashSet()) { it.id }

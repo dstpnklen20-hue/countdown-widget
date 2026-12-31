@@ -3,6 +3,7 @@ package com.claudecode.tiktak.core
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.time.DayOfWeek.TUESDAY
 import java.time.DayOfWeek.FRIDAY
 import java.time.DayOfWeek.MONDAY
 import java.time.DayOfWeek.WEDNESDAY
@@ -75,6 +76,7 @@ class RepeatRuleTest {
         assertEquals("Каждые 3 дня", RepeatRule(Freq.DAILY, 3).describe())
         assertEquals("По будням", RepeatRule.parse("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR")!!.describe())
         assertEquals("Каждую неделю в среду", RepeatRule(Freq.WEEKLY, byDay = listOf(WeekdayNum(WEDNESDAY))).describe())
+        assertEquals("Каждую неделю во вторник", RepeatRule(Freq.WEEKLY, byDay = listOf(WeekdayNum(TUESDAY))).describe())
         assertEquals("Каждые 2 недели: пн, пт", RepeatRule(Freq.WEEKLY, 2, listOf(WeekdayNum(FRIDAY), WeekdayNum(MONDAY))).describe())
         assertEquals("Ежемесячно, последний день", RepeatRule(Freq.MONTHLY, byMonthDay = -1).describe())
         assertEquals("Ежемесячно, второй пн", RepeatRule.parse("FREQ=MONTHLY;BYDAY=2MO")!!.describe())

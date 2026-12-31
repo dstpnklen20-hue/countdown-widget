@@ -137,4 +137,21 @@ class SmartListsTest {
             assertEquals(f, TaskFilter.parse(f.key))
         }
     }
+
+    @Test
+    fun aTaskOverMidnightBelongsToTheDayItStarts() {
+        val night = task("Смена", today.plusDays(1), LocalTime.of(1, 0)).copy(startAt = timedDue(today, LocalTime.of(23, 0), zone).at)
+        assertTrue(match(TaskFilter.Today, night))
+        assertFalse(match(TaskFilter.Tomorrow, night))
+        // After midnight it still goes on; once over, it is late.
+        val tomorrow = today.plusDays(1)
+        assertFalse(night.isOverdue(timedDue(tomorrow, LocalTime.of(0, 30), zone).at, tomorrow, zone))
+        assertTrue(night.isOverdue(timedDue(tomorrow, LocalTime.of(1, 30), zone).at, tomorrow, zone))
+    }
+
+    @Test
+    fun tasksOfADeletedListShowInTheInbox() {
+        val shown = listOf(task("a", null, list = "gone"), task("b", null, list = "work")).withHome(setOf("work"))
+        assertEquals(listOf(TaskList.INBOX_ID, "work"), shown.map { it.listId })
+    }
 }

@@ -46,7 +46,7 @@ fun RepeatRule.describe(): String {
             val days = byDay.map { it.day }.sorted()
             when {
                 interval == 1 && days == RepeatRule.WEEKDAYS -> "По будням"
-                interval == 1 && days.size == 1 -> "Каждую неделю в ${DAY_ACC.getValue(days.single())}"
+                interval == 1 && days.size == 1 -> "Каждую неделю ${if (days.single() == DayOfWeek.TUESDAY) "во" else "в"} ${DAY_ACC.getValue(days.single())}"
                 else -> {
                     val head = if (interval == 1) "Каждую неделю" else "Каждые $interval ${plural(interval, "неделю", "недели", "недель")}"
                     if (days.isEmpty()) head else head + ": " + days.joinToString(", ") { SHORT_DAYS.getValue(it) }

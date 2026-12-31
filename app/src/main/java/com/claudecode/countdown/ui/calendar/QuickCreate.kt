@@ -109,6 +109,10 @@ fun naturalText(picked: EventTime, text: String, today: LocalDate = LocalDate.no
         r.durationMinutes != null -> from.plusMinutes(r.durationMinutes!!.toLong())
         else -> from.plus(length)
     }
+    // "с 5 по 15 января": the whole days from the first to the last.
+    r.endDate?.let { last ->
+        return NaturalText(EventTime(day, picked.start, last, picked.end, true), r.title, r.repeat?.toRRule(), r.recognized, false)
+    }
     val allDay = picked.allDay && r.time == null
     return NaturalText(
         EventTime(from.toLocalDate(), from.toLocalTime(), to.toLocalDate(), to.toLocalTime(), allDay),
