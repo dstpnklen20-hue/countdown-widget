@@ -153,3 +153,23 @@ test("edits reach the journal before a reload, a big import writes it once", asy
   expect(writes).toBe(1);
   expect(JSON.parse([...saved.values()][0]).pending).toHaveLength(2_000);
 });
+
+test("two browsers merging different edits with the same third one end up alike, with every edit", async () => {
+  const a = await start(), b = await start();
+  put(a, "t", { title: "Было" });
+  await a.sync();
+  await b.sync();
+  put(a, "t", { content: "Заметка" });
+  put(b, "t", { priority: 3 });
+  elsewhere("t", { title: "С телефона" }, 1_000);
+  // Both pull before either pushes: each makes its own merge, with one and the same stamp.
+  type Inner = { pull(): Promise<void>; push(): Promise<void> };
+  const [x, y] = [a, b] as unknown as Inner[];
+  await x.pull();
+  await y.pull();
+  await x.push();
+  await y.pull();
+  await y.push();
+  for (const s of [a, b, a]) await s.sync();
+  for (const t of [a.get("tasks", "t"), b.get("tasks", "t"), server.task("t")]) expect(t).toMatchObject({ title: "С телефона", content: "Заметка", priority: 3 });
+});

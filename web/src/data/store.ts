@@ -80,6 +80,8 @@ interface Journal { pending: PendingEdit[]; deletes: string[] }
 
 type TabMessage = { type: "put"; records: PendingEdit[] } | { type: "purge"; kind: Kind; ids: string[] };
 
+type Row = Record<string, unknown>;
+
 const key = (kind: string, id: string) => `${kind}|${id}`;
 
 export class Store implements Rows {
@@ -252,7 +254,8 @@ export class Store implements Rows {
       const rec: PendingEdit = {
         kind, id, updatedAt: stamped.updatedAt, deleted: !!(stamped as { deleted: number }).deleted, data: stamped as unknown as Record<string, unknown>,
         base: waiting ? waiting.base ?? null : (stored as Record<string, unknown> | undefined) ?? null,
-        sent: waiting?.sent,
+        // Other tabs heard of the version this one replaces and may have sent it.
+        sent: waiting ? sentWith(waiting.sent, [waiting.data]) : undefined,
       };
       this.pending.set(key(kind, id), rec);
       this.unsaved.add(key(kind, id));
@@ -599,7 +602,7 @@ export class Store implements Rows {
       }
     }
     if (local && waiting?.base) {
-      if (rec.updatedAt <= Number(waiting.base.updatedAt) || rec.updatedAt === local.updatedAt) return false;
+      if (rec.updatedAt <= Number(waiting.base.updatedAt) || (rec.updatedAt === local.updatedAt && sameRow(local as Row, remote))) return false;
       const merged = mergeRows(kind, waiting.base, local as unknown as Record<string, unknown>, remote, this.goalOf(kind, remote));
       if (sameRow(merged, remote)) {
         this.pending.delete(k);
@@ -611,7 +614,8 @@ export class Store implements Rows {
       this.touch();
       return true;
     }
-    if (local && local.updatedAt >= rec.updatedAt) return false;
+    // Two merges made apart can carry one stamp and differ: the server's version is everybody's.
+    if (local && (local.updatedAt > rec.updatedAt || (local.updatedAt === rec.updatedAt && sameRow(local as Row, remote)))) return false;
     map.set(rec.id, remote as never);
     this.pending.delete(k);
     this.touch();
