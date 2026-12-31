@@ -15,6 +15,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,8 +67,8 @@ class SyncManager(
     private val mutex = Mutex()
     /** The wait before a sync; a new request starts it over. */
     private var pending: Job? = null
-    /** The sync itself: never cancelled by a new request, or it would not know what the server has stored. */
-    private var running: Job? = null
+    /** The syncs themselves: a new request never cancels one, or it would not know what the server has stored; signing out does. */
+    private val runs = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
     /** A run waits for the one under way: it will take every change made till then. */
     private val queued = AtomicBoolean()
 
@@ -160,7 +162,8 @@ class SyncManager(
     /** Stops syncing; the data stays on the device. */
     suspend fun signOut() {
         pending?.cancel()
-        running?.cancel()
+        runs.coroutineContext.cancelChildren()
+        queued.set(false)
         loadSession()?.let { SupabaseAuth.signOut(it) }
         prefs.edit().clear().commit()
         WorkManager.getInstance(context).cancelUniqueWork(WORK)
@@ -175,7 +178,7 @@ class SyncManager(
         pending?.cancel()
         pending = scope.launch {
             delay(delayMs)
-            if (queued.compareAndSet(false, true)) running = scope.launch { syncNow() }
+            if (queued.compareAndSet(false, true)) runs.launch { syncNow() }
         }
     }
 

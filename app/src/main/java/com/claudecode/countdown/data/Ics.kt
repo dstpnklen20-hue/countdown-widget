@@ -5,7 +5,9 @@ import com.claudecode.countdown.data.db.Task
 import com.claudecode.countdown.data.db.TaskStatus
 import com.claudecode.countdown.domain.allDayDue
 import com.claudecode.countdown.domain.dueDay
+import com.claudecode.countdown.domain.movedRule
 import com.claudecode.countdown.domain.skippedDays
+import com.claudecode.countdown.domain.toExDates
 import com.claudecode.tiktak.core.RepeatRule
 import java.time.Instant
 import java.time.LocalDate
@@ -13,6 +15,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.UUID
 
 /** One VEVENT or VTODO read from a file: the entry and its reminders (minutes before). */
@@ -45,7 +48,9 @@ object Ics {
             val sameReminders = item.reminders.toSet() == had.mapNotNull { it.offsetMinutes }.toSet()
             val task = importedOver(existing, item.task)
             if (task == existing && (sameReminders || !existing.isEvent)) continue
-            if (existing.isEvent) repo.saveEvent(task, if (sameReminders) had else specs, existing) else repo.update(task)
+            // Stored as it is: [TaskRepository.saveEvent] is for one occurrence changed in the editor.
+            if (existing.isEvent && !sameReminders) repo.setReminders(existing.id, specs)
+            repo.update(task)
         }
         return items.size
     }
@@ -62,7 +67,12 @@ object Ics {
         if (own?.content != read.content) out = out.copy(content = read.content)
         if (own?.location != read.location) out = out.copy(location = read.location)
         if (own == null || own.startAt != read.startAt || own.dueAt != read.dueAt || own.isAllDay != read.isAllDay) {
-            out = out.copy(startAt = read.startAt, dueAt = read.dueAt, isAllDay = read.isAllDay, timeZone = read.timeZone, startZone = null, endZone = null)
+            // A moment (a countdown, an event with no length) was written as half an hour: it stays a moment.
+            val moment = !read.isAllDay && (existing.startAt == null || existing.startAt == existing.dueAt) && read.startAt != null && read.dueAt == read.startAt + 30 * 60_000L
+            out = out.copy(
+                startAt = if (moment && existing.startAt == null) null else read.startAt, dueAt = if (moment) read.startAt else read.dueAt,
+                isAllDay = read.isAllDay, timeZone = read.timeZone, startZone = null, endZone = null,
+            )
         }
         if (own?.repeatRule != read.repeatRule) out = out.copy(repeatRule = read.repeatRule)
         if (own?.exDates != read.exDates) out = out.copy(exDates = read.exDates)
@@ -160,9 +170,14 @@ object Ics {
         val uid = one("UID")?.value ?: UUID.randomUUID().toString()
         val title = one("SUMMARY")?.value?.let(::unescape)?.trim().orEmpty().ifEmpty { "(Без названия)" }
         val id = OWN_UID.find(uid.trim())?.groupValues?.get(1)?.lowercase() ?: UUID.nameUUIDFromBytes("ics:$uid".toByteArray()).toString()
-        val rule = one("RRULE")?.value?.let { RepeatRule.parse(it)?.toRRule() }
+        // Files count a series by the days it starts on, Tik Tak by the days it ends on.
+        val rrule = one("RRULE")?.value?.let { RepeatRule.parse(it)?.toRRule() }
         val content = one("DESCRIPTION")?.value?.let(::unescape).orEmpty()
         val location = one("LOCATION")?.value?.let(::unescape)?.trim()?.ifEmpty { null }
+        fun rule(first: LocalDate, last: LocalDate) = movedRule(rrule, ChronoUnit.DAYS.between(first, last), last)
+        fun skipped(first: LocalDate, last: LocalDate) = props.filter { it.name == "EXDATE" }
+            .flatMap { p -> p.value.split(',').mapNotNull { v -> parseWhen(Prop("EXDATE", p.params, v), zone)?.date } }
+            .map { it.plusDays(ChronoUnit.DAYS.between(first, last)) }.toSet().toExDates()
         if (!event) {
             val due = one("DUE")?.let { parseWhen(it, zone) } ?: one("DTSTART")?.let { parseWhen(it, zone) }
             val done = one("STATUS")?.value == "COMPLETED"
@@ -170,7 +185,8 @@ object Ics {
             return IcsItem(
                 Task(
                     id = id, title = title, content = content, startAt = begin?.at, dueAt = due?.at, isAllDay = due?.allDay ?: false,
-                    timeZone = zone.id, repeatRule = rule, status = if (done) TaskStatus.DONE else TaskStatus.OPEN,
+                    timeZone = zone.id, repeatRule = if (due == null) rrule else rule(begin?.date ?: due.date, due.date),
+                    exDates = due?.let { skipped(begin?.date ?: it.date, it.date) }, status = if (done) TaskStatus.DONE else TaskStatus.OPEN,
                     completedAt = if (done) System.currentTimeMillis() else null,
                 ),
                 alarms,
@@ -187,9 +203,6 @@ object Ics {
                 else -> start
             }
         }
-        val exDates = props.filter { it.name == "EXDATE" }.flatMap { p ->
-            p.value.split(',').mapNotNull { v -> parseWhen(Prop("EXDATE", p.params, v), zone)?.date }
-        }
         val task = if (start.allDay) {
             // The end of an all-day event is the day after its last day.
             val last = maxOf(start.date, end.date.minusDays(1))
@@ -197,13 +210,8 @@ object Ics {
         } else {
             Task(id = id, title = title, isEvent = true, startAt = start.at, dueAt = maxOf(end.at, start.at), timeZone = zone.id)
         }
-        return IcsItem(
-            task.copy(
-                content = content, location = location, repeatRule = rule,
-                exDates = exDates.distinct().sorted().joinToString(",").ifEmpty { null },
-            ),
-            alarms,
-        )
+        val last = task.dueDay(zone) ?: start.date
+        return IcsItem(task.copy(content = content, location = location, repeatRule = rule(start.date, last), exDates = skipped(start.date, last)), alarms)
     }
 
     // --- Writing ---
@@ -256,17 +264,14 @@ object Ics {
                 line(if (t.isAllDay) "DUE;VALUE=DATE:${(t.dueDay(zone) ?: LocalDate.now()).format(DATE)}" else "DUE:${utc(due)}")
                 line("STATUS:" + if (t.isDone) "COMPLETED" else "NEEDS-ACTION")
             }
-            t.repeatRule?.let { line("RRULE:$it") }
-            val skipped = t.skippedDays()
+            // Tik Tak counts a series by the days it ends on, files by the days it starts on.
+            val from = Instant.ofEpochMilli(t.startAt?.takeIf { it <= due } ?: due).atZone(zone)
+            val lead = t.dueDay(zone)?.let { ChronoUnit.DAYS.between(from.toLocalDate(), it) } ?: 0
+            movedRule(t.repeatRule, -lead, from.toLocalDate())?.let { line("RRULE:$it") }
+            val skipped = t.skippedDays().sorted().map { it.minusDays(lead) }
             if (skipped.isNotEmpty()) {
-                if (t.isAllDay) line("EXDATE;VALUE=DATE:" + skipped.sorted().joinToString(",") { it.format(DATE) })
-                else {
-                    val time = Instant.ofEpochMilli(t.startAt?.takeIf { it <= due } ?: due).atZone(zone).toLocalTime()
-                    val dueDay = t.dueDay(zone)
-                    val startDay = Instant.ofEpochMilli(t.startAt?.takeIf { it <= due } ?: due).atZone(zone).toLocalDate()
-                    val lead = if (dueDay != null) java.time.temporal.ChronoUnit.DAYS.between(startDay, dueDay) else 0
-                    line("EXDATE:" + skipped.sorted().joinToString(",") { utc(it.minusDays(lead).atTime(time).atZone(zone).toInstant().toEpochMilli()) })
-                }
+                if (t.isAllDay) line("EXDATE;VALUE=DATE:" + skipped.joinToString(",") { it.format(DATE) })
+                else line("EXDATE:" + skipped.joinToString(",") { utc(it.atTime(from.toLocalTime()).atZone(zone).toInstant().toEpochMilli()) })
             }
             t.location?.let { line("LOCATION:${escape(it)}") }
             if (t.content.isNotBlank()) line("DESCRIPTION:${escape(t.content)}")

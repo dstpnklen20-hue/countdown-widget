@@ -210,6 +210,7 @@ group("QuickAddParser", () => {
     expect(flat.time).toBe(12 * 60 + 30);
     expect(p("завтра в 10 комнату убрать").time).toBe(10 * 60);
     expect(p("собрание в 5 школе").time).toBeNull();
+    expect(p("Отвести сына в 3 группу").title).toBe("Отвести сына в 3 группу");
   });
 
   test("an amount after на is a length", () => {

@@ -425,7 +425,7 @@ class TaskRepository(
     suspend fun remindersOf(taskId: String): List<ReminderSpec> = reminders.forTask(taskId).map { it.spec() }
 
     /** Makes the task's reminders exactly [wanted]: removes the others, adds the missing ones. */
-    private suspend fun setReminders(taskId: String, wanted: Collection<ReminderSpec>) {
+    suspend fun setReminders(taskId: String, wanted: Collection<ReminderSpec>) {
         val current = reminders.forTask(taskId)
         val keep = wanted.toSet()
         for (r in current) if (r.spec() !in keep) reminders.softDelete(r.id)

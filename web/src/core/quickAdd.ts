@@ -108,7 +108,9 @@ const NOON = rx(`${L}(в полдень|at noon|noon)${R}`);
 // "в 2 часа дня": the word "часа" belongs to the time.
 /** "в 2 подъезде", "к 5 кабинету", "в 2 раза": the number of a place or of times, not an hour ("в 10 комнату убрать" is one). */
 const NOT_PLACE = "(?!\\s+(?:раза|(?:подъезд|класс|кабинет|магазин|корпус|дом|этаж|офис|экземпляр|окн|зал|отделени|вагон|ряд|пункт)(?:е|и|у|ю|ах|ях|ам|ям)|(?:квартир|школ|палат|больниц|поликлиник|аудитори|комнат|групп|строк|част)(?:е|и|ах|ях|ам|ям))(?![\\p{L}\\p{N}]))";
-const TIME_WITH_PREP = rx(`${L}(?:в|к|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2})|(?![:.]\\d)${NOT_PLACE})(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?${R}`);
+/** "отвести сына в 3 группу": nobody does it at three in the morning. */
+const NOT_AT_NIGHT = "(?!0?[1-7]\\s+(?:квартир|школ|палат|больниц|поликлиник|аудитори|комнат|групп)(?:у|ю)(?![\\p{L}\\p{N}]))";
+const TIME_WITH_PREP = rx(`${L}(?:в|к|at|@)\\s*${NOT_AT_NIGHT}(\\d{1,2})(?:[:.](\\d{2})|(?![:.]\\d)${NOT_PLACE})(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?${R}`);
 const SUFFIX = "(утра|дня|вечера|ночи|am|pm)";
 /** Six groups: start hour, minutes, suffix; end hour, minutes, suffix. */
 const TIME_RANGE = rx(`${L}(?:с|from)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*${SUFFIX}?\\s*(?:до|to|-|–|—)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*${SUFFIX}?${R}`);
@@ -258,7 +260,7 @@ export class QuickAddParser {
         const days = repeat.freq === "WEEKLY" ? repeat.byDay.map((w) => nextOrSame(first, w.day)).sort() : [];
         if (days.length && days[0] <= last) day = days[0];
         repeat = { ...repeat, until: last };
-      } else if (repeat && time != null && repeat.freq === "WEEKLY" && !repeat.byDay.length) {
+      } else if (repeat && time != null && repeat.freq === "WEEKLY" && !repeat.byDay.length && (repeat.interval === 1 || dayOfWeek(last) !== MONDAY)) {
         repeat = { ...repeat, byDay: [first, last].map((d) => ({ day: dayOfWeek(d), ordinal: 0 })).sort((a, b) => a.day - b.day) };
       }
       if (repeat && (span || time != null)) endDate = null;

@@ -84,7 +84,7 @@ private fun exported(t: Task, zone: ZoneId): ExportedEvent? {
             end = if (rule == null) lastDay.plusDays(1).utcMidnight() else null,
             duration = if (rule != null) "P${days}D" else null,
             allDay = true, timeZone = "UTC",
-            rrule = rule?.let { providerRule(it, null, zone) },
+            rrule = rule?.let { providerRule(it, firstDay, lastDay, null, zone) },
             exDate = t.exDates(firstDay, lastDay, null, zone),
         )
     }
@@ -104,7 +104,7 @@ private fun exported(t: Task, zone: ZoneId): ExportedEvent? {
         end = if (rule == null) end else null,
         duration = if (rule != null) "P${(end - start) / 1000}S" else null,
         allDay = false, timeZone = tz,
-        rrule = rule?.let { providerRule(it, start, zone) },
+        rrule = rule?.let { providerRule(it, startDay, t.dueDay(zone) ?: startDay, start, zone) },
         exDate = t.exDates(startDay, t.dueDay(zone) ?: startDay, start, zone),
     )
 }
@@ -115,10 +115,12 @@ private fun Task.allDayZone(zone: ZoneId): ZoneId =
 private fun LocalDate.utcMidnight(): Long = atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
 
 /**
- * The rule in the form calendars take: UNTIL of a timed entry must be a UTC moment (the end of
+ * The rule in the form calendars take: by the days the entry starts on (Tik Tak counts a series by the
+ * days it ends on, which for a night shift is the day after), and UNTIL of a timed entry must be a UTC moment (the end of
  * that day here), while Tik Tak keeps a date.
  */
-private fun providerRule(rule: RepeatRule, start: Long?, zone: ZoneId): String {
+private fun providerRule(own: RepeatRule, firstDay: LocalDate, lastDay: LocalDate, start: Long?, zone: ZoneId): String {
+    val rule = RepeatRule.parse(movedRule(own.toRRule(), -ChronoUnit.DAYS.between(firstDay, lastDay), firstDay)) ?: own
     val until = rule.until ?: return rule.toRRule()
     val text = rule.copy(until = null).toRRule()
     val value = if (start == null) until.format(DateTimeFormatter.BASIC_ISO_DATE)

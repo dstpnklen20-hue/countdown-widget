@@ -1,8 +1,9 @@
 import { DateTime } from "luxon";
-import { type LocalDate, plusDays } from "../core/date";
+import { type LocalDate, daysBetween, plusDays } from "../core/date";
 import { parseRule, toRRule } from "../core/repeatRule";
-import { allDayDue, dueDay, localDateOf, zone as deviceZone } from "../domain/dates";
-import { isCountdown, isDone, skippedDays } from "../domain/tasks";
+import { allDayDue, dueDay, epochAt, localDateOf, localTimeOf, zone as deviceZone } from "../domain/dates";
+import { movedRule } from "../domain/series";
+import { isCountdown, isDone, skippedDays, toExDates } from "../domain/tasks";
 import { type Task, blank } from "./model";
 
 /**
@@ -113,7 +114,14 @@ function toItem(props: Prop[], alarms: number[], event: boolean, zone: string): 
   // The same id as the app gives this UID, so a file imported on both stays one entry.
   const id = OWN_UID.exec(uid.trim())?.[1].toLowerCase() ?? nameUuid(`ics:${uid}`);
   const parsedRule = parseRule(one("RRULE")?.value);
-  const repeatRule = parsedRule ? toRRule(parsedRule) : null;
+  // Files count a series by the days it starts on, Tik Tak by the days it ends on.
+  const rrule = parsedRule ? toRRule(parsedRule) : null;
+  const series = (first: LocalDate, last: LocalDate) => ({
+    repeatRule: movedRule(rrule, daysBetween(first, last), last),
+    exDates: toExDates(props.filter((p) => p.name === "EXDATE")
+      .flatMap((p) => p.value.split(",").map((v) => parseWhen({ name: "EXDATE", params: p.params, value: v }, zone)?.date).filter((d): d is string => !!d))
+      .map((d) => plusDays(d, daysBetween(first, last)))),
+  });
   const content = one("DESCRIPTION") ? unescape(one("DESCRIPTION")!.value) : "";
   const location = one("LOCATION") ? unescape(one("LOCATION")!.value).trim() || null : null;
   if (!event) {
@@ -121,9 +129,11 @@ function toItem(props: Prop[], alarms: number[], event: boolean, zone: string): 
     const due = dueProp ? parseWhen(dueProp, zone) : null;
     const done = one("STATUS")?.value === "COMPLETED";
     const begin = one("DUE") && one("DTSTART") ? parseWhen(one("DTSTART")!, zone) : null;
+    const from = begin && due && begin.at < due.at ? begin : null;
     return {
       task: blank.task({
-        id, title, content, startAt: begin && due && begin.at < due.at ? begin.at : null, dueAt: due?.at ?? null, isAllDay: due?.allDay ? 1 : 0, timeZone: zone, repeatRule,
+        id, title, content, startAt: from?.at ?? null, dueAt: due?.at ?? null, isAllDay: due?.allDay ? 1 : 0, timeZone: zone,
+        ...(due ? series(from?.date ?? due.date, due.date) : { repeatRule: rrule }),
         status: done ? "DONE" : "OPEN", completedAt: done ? Date.now() : null,
       }),
       reminders: alarms,
@@ -144,8 +154,6 @@ function toItem(props: Prop[], alarms: number[], event: boolean, zone: string): 
     else if (start.allDay) end = { at: allDayDue(plusDays(start.date, 1), zone).at, allDay: true, date: plusDays(start.date, 1) };
     else end = start;
   }
-  const exDates = props.filter((p) => p.name === "EXDATE").flatMap((p) =>
-    p.value.split(",").map((v) => parseWhen({ name: "EXDATE", params: p.params, value: v }, zone)?.date).filter((d): d is string => !!d));
   let task: Task;
   if (start.allDay) {
     // The end of an all-day event is the day after its last day.
@@ -155,8 +163,7 @@ function toItem(props: Prop[], alarms: number[], event: boolean, zone: string): 
   } else {
     task = blank.task({ id, title, isEvent: 1, startAt: start.at, dueAt: Math.max(end.at, start.at), timeZone: zone });
   }
-  const ex = [...new Set(exDates)].sort().join(",");
-  return { task: { ...task, content, location, repeatRule, exDates: ex || null }, reminders: alarms };
+  return { task: { ...task, content, location, ...series(start.date, dueDay(task, zone) ?? start.date) }, reminders: alarms };
 }
 
 /**
@@ -173,7 +180,9 @@ export function importedOver(existing: Task, read: Task, zone: string = deviceZo
   if (differs(["content"])) changes.content = read.content;
   if (differs(["location"])) changes.location = read.location;
   if (differs(["startAt", "dueAt", "isAllDay"])) {
-    Object.assign(changes, { startAt: read.startAt, dueAt: read.dueAt, isAllDay: read.isAllDay, timeZone: read.timeZone, startZone: null, endZone: null });
+    // A moment (a countdown, an event with no length) was written as half an hour: it stays a moment.
+    const moment = !read.isAllDay && (existing.startAt == null || existing.startAt === existing.dueAt) && read.startAt != null && read.dueAt === read.startAt + 30 * 60_000;
+    Object.assign(changes, { startAt: moment && existing.startAt == null ? null : read.startAt, dueAt: moment ? read.startAt : read.dueAt, isAllDay: read.isAllDay, timeZone: read.timeZone, startZone: null, endZone: null });
   }
   if (differs(["repeatRule"])) changes.repeatRule = read.repeatRule;
   if (differs(["exDates"])) changes.exDates = read.exDates;
@@ -233,15 +242,15 @@ export function writeIcs(items: IcsItem[], zone: string = deviceZone()): string 
       line(t.isAllDay ? `DUE;VALUE=DATE:${basic(dueDay(t, zone) ?? localDateOf(Date.now(), zone))}` : `DUE:${utc(due)}`);
       line("STATUS:" + (isDone(t) ? "COMPLETED" : "NEEDS-ACTION"));
     }
-    if (t.repeatRule) line(`RRULE:${t.repeatRule}`);
-    const skipped = [...skippedDays(t)].sort();
+    // Tik Tak counts a series by the days it ends on, files by the days it starts on.
+    const first = localDateOf(start, zone);
+    const lead = daysBetween(first, dueDay(t, zone) ?? first);
+    const rule = movedRule(t.repeatRule, -lead, first);
+    if (rule) line(`RRULE:${rule}`);
+    const skipped = [...skippedDays(t)].sort().map((d) => plusDays(d, -lead));
     if (skipped.length) {
       if (t.isAllDay) line("EXDATE;VALUE=DATE:" + skipped.map(basic).join(","));
-      else {
-        const time = DateTime.fromMillis(start, { zone });
-        const lead = Math.round((Date.parse(dueDay(t, zone) ?? "") - Date.parse(localDateOf(start, zone))) / 86_400_000) || 0;
-        line("EXDATE:" + skipped.map((d) => utc(DateTime.fromISO(plusDays(d, -lead), { zone }).set({ hour: time.hour, minute: time.minute }).toMillis())).join(","));
-      }
+      else line("EXDATE:" + skipped.map((d) => utc(epochAt(d, localTimeOf(start, zone), zone))).join(","));
     }
     if (t.location) line(`LOCATION:${escape(t.location)}`);
     if (t.content.trim()) line(`DESCRIPTION:${escape(t.content)}`);

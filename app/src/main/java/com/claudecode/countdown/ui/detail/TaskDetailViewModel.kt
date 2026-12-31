@@ -15,6 +15,7 @@ import com.claudecode.countdown.domain.Due
 import com.claudecode.countdown.domain.allDayDue
 import com.claudecode.countdown.domain.dueDay
 import com.claudecode.countdown.domain.durationMinutes
+import com.claudecode.countdown.domain.localDateOf
 import com.claudecode.countdown.domain.movedRule
 import com.claudecode.countdown.domain.skippedDays
 import com.claudecode.countdown.domain.toExDates
@@ -122,11 +123,13 @@ class TaskDetailViewModel(
             val to = next.dueDay()
             when {
                 due == null -> next.copy(repeatRule = null, exDates = null)
-                next.repeatRule == null || from == null || to == null || from == to -> next
-                (RepeatRule.parse(next.repeatRule)?.byDay?.size ?: 0) > 1 -> next
+                next.repeatRule == null || from == null || to == null -> next
                 else -> {
-                    val days = ChronoUnit.DAYS.between(from, to)
-                    next.copy(repeatRule = movedRule(next.repeatRule, days, to), exDates = it.skippedDays().map { d -> d.plusDays(days) }.toSet().toExDates())
+                    // The rule counts the days a task ends on: a night shift moved to the daytime keeps its weekdays.
+                    val several = (RepeatRule.parse(next.repeatRule)?.byDay?.size ?: 0) > 1
+                    val starts = ChronoUnit.DAYS.between(localDateOf(it.startAt ?: it.dueAt!!), localDateOf(next.startAt ?: next.dueAt!!))
+                    val days = ChronoUnit.DAYS.between(from, to) - if (several) starts else 0
+                    if (days == 0L) next else next.copy(repeatRule = movedRule(next.repeatRule, days, to), exDates = it.skippedDays().map { d -> d.plusDays(days) }.toSet().toExDates())
                 }
             }
         }

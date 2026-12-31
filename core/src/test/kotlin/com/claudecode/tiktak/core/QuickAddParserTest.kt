@@ -189,6 +189,7 @@ class QuickAddParserTest {
         assertEquals(LocalTime.of(12, 30), flat.time)
         assertEquals(LocalTime.of(10, 0), p("завтра в 10 комнату убрать").time)
         assertNull(p("собрание в 5 школе").time)
+        assertEquals("Отвести сына в 3 группу", p("Отвести сына в 3 группу").title)
     }
 
     @Test

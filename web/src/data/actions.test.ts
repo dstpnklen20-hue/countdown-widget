@@ -217,6 +217,27 @@ test("a night shift on Mondays stays on Mondays", () => {
   const task = actions.quickAdd("каждый понедельник с 23 до 1 дежурство", "inbox")!;
   const next = nextOccurrence(task, task.dueAt!)!;
   for (const t of [task, next]) expect(new Date(t.startAt!).getDay()).toBe(1);
+  // Out of the app and back in it is still on Mondays; moved to the daytime, a shift keeps its weekdays.
+  const file = writeIcs([{ task: next, reminders: [] }]);
+  expect(file).toContain("RRULE:FREQ=WEEKLY;BYDAY=MO");
+  expect(parseIcs(file)[0].task.repeatRule).toBe("FREQ=WEEKLY;BYDAY=TU");
+  const store = memory(), other = new Actions(store);
+  const shift = other.quickAdd("по будням с 22 до 6 смена", "inbox")!;
+  expect(shift.repeatRule).toBe("FREQ=WEEKLY;BYDAY=TU,WE,TH,FR,SA");
+  other.setDue(shift, timedDue(plusDays(dueDay(shift)!, -1), 9 * 60), 480);
+  expect(store.get("tasks", shift.id)!.repeatRule).toBe("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR");
+});
+
+test("days cancelled in a file are cancelled in the series it is imported over", () => {
+  const store = memory();
+  const actions = new Actions(store);
+  const at = (h: number) => timedDue(today, h * 60).at;
+  const id = actions.saveEvent(blank.task({ title: "Урок", isEvent: 1, startAt: at(9), dueAt: at(10), repeatRule: "FREQ=WEEKLY" }), []);
+  const ev = store.get("tasks", id)!;
+  actions.importIcs(parseIcs(writeIcs([{ task: { ...ev, exDates: plusDays(today, 7) }, reminders: [] }])), null);
+  expect(store.get("tasks", id)!.exDates).toBe(plusDays(today, 7));
+  actions.importIcs(parseIcs(writeIcs([{ task: ev, reminders: [] }])), null);
+  expect(store.get("tasks", id)!.exDates).toBeNull();
 });
 
 test("a countdown runs to the start", () => {

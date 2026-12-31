@@ -108,7 +108,7 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
                 r.byDay.takeIf { r.freq == Freq.WEEKLY && it.isNotEmpty() }?.minOf { first.with(TemporalAdjusters.nextOrSame(it.day)) }
                     ?.takeIf { it <= last }?.let { date = it }
                 repeat = r.copy(until = last)
-            } else if (r != null && time != null && r.freq == Freq.WEEKLY && r.byDay.isEmpty()) {
+            } else if (r != null && time != null && r.freq == Freq.WEEKLY && r.byDay.isEmpty() && (r.interval == 1 || last.dayOfWeek != MONDAY)) {
                 repeat = r.copy(byDay = listOf(date!!, last).map { WeekdayNum(it.dayOfWeek) }.sortedBy { it.day })
             }
             if (repeat != null && (span || time != null)) endDate = null
@@ -401,8 +401,10 @@ class QuickAddParser(private val today: LocalDate, private val now: LocalTime) {
         private val NOON = rx("$L(в полдень|at noon|noon)$R")
         /** "в 2 подъезде", "к 5 кабинету", "в 2 раза": the number of a place or of times, not an hour ("в 10 комнату убрать" is one). */
         private const val NOT_PLACE = "(?!\\s+(?:раза|(?:подъезд|класс|кабинет|магазин|корпус|дом|этаж|офис|экземпляр|окн|зал|отделени|вагон|ряд|пункт)(?:е|и|у|ю|ах|ях|ам|ям)|(?:квартир|школ|палат|больниц|поликлиник|аудитори|комнат|групп|строк|част)(?:е|и|ах|ях|ам|ям))(?![\\p{L}\\p{N}]))"
+        /** "отвести сына в 3 группу": nobody does it at three in the morning. */
+        private const val NOT_AT_NIGHT = "(?!0?[1-7]\\s+(?:квартир|школ|палат|больниц|поликлиник|аудитори|комнат|групп)(?:у|ю)(?![\\p{L}\\p{N}]))"
         // "в 2 часа дня": the word "часа" belongs to the time.
-        private val TIME_WITH_PREP = rx("$L(?:в|к|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2})|(?![:.]\\d)$NOT_PLACE)(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?$R")
+        private val TIME_WITH_PREP = rx("$L(?:в|к|at|@)\\s*$NOT_AT_NIGHT(\\d{1,2})(?:[:.](\\d{2})|(?![:.]\\d)$NOT_PLACE)(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?$R")
         private const val SUFFIX = "(утра|дня|вечера|ночи|am|pm)"
         /** Six groups: start hour, minutes, suffix; end hour, minutes, suffix. */
         private val TIME_RANGE = rx("$L(?:с|from)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*$SUFFIX?\\s*(?:до|to|-|–|—)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*$SUFFIX?$R")

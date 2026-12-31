@@ -3,7 +3,7 @@ import type { LocalDate } from "../core/date";
 import { daysBetween, plusDays, toEpochDay } from "../core/date";
 import { QuickAddParser } from "../core/quickAdd";
 import { parseRule, toRRule } from "../core/repeatRule";
-import { type Due, allDayDue, dueDay, nowMinute, timedDue, todayDate } from "../domain/dates";
+import { type Due, allDayDue, dueDay, localDateOf, nowMinute, timedDue, todayDate } from "../domain/dates";
 import { type SeriesScope, atOccurrence, deleteFromSeries, editSeries, movedRule, ruleFromStart } from "../domain/series";
 import { type FilterKey, daysLater, durationMinutes, nextOccurrence, skippedDays, toExDates } from "../domain/tasks";
 import {
@@ -160,9 +160,12 @@ export class Actions {
     }
     // "Every Monday" put on a Wednesday goes on on Wednesdays; a rule with several weekdays stays as it is.
     const from = dueDay(task), to = dueDay(next);
-    if (next.repeatRule && from && to && from !== to && (parseRule(next.repeatRule)?.byDay.length ?? 0) <= 1) {
-      const days = daysBetween(from, to);
-      next = { ...next, repeatRule: movedRule(next.repeatRule, days, to), exDates: toExDates([...skippedDays(task)].map((d) => plusDays(d, days))) };
+    if (next.repeatRule && from && to) {
+      // The rule counts the days a task ends on: a night shift moved to the daytime keeps its weekdays.
+      const several = (parseRule(next.repeatRule)?.byDay.length ?? 0) > 1;
+      const starts = daysBetween(localDateOf(task.startAt ?? task.dueAt!), localDateOf(next.startAt ?? next.dueAt!));
+      const days = daysBetween(from, to) - (several ? starts : 0);
+      if (days) next = { ...next, repeatRule: movedRule(next.repeatRule, days, to), exDates: toExDates([...skippedDays(task)].map((d) => plusDays(d, days))) };
     }
     const undos = [this.update(next)];
     if (due?.isAllDay && !task.isAllDay) undos.push(this.wholeDays(task.id));
@@ -595,8 +598,9 @@ export class Actions {
       const sameReminders = minutes(item.reminders) === minutes(had.map((r) => r.offsetMinutes));
       const task = importedOver(existing, read);
       if (task === existing && (sameReminders || !existing.isEvent)) continue;
-      if (existing.isEvent) this.saveEvent(task, sameReminders ? had : specs, existing);
-      else this.update(task);
+      // Stored as it is: saveEvent is for one occurrence changed in the editor.
+      this.update(task);
+      if (existing.isEvent && !sameReminders) this.setReminders(existing.id, specs);
     }
     return items.length;
   }

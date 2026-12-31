@@ -176,5 +176,10 @@ class RepeatCompletionTest {
 
         Ics.import(repo, file.replace("SUMMARY:Отчёт", "SUMMARY:Отчёт за год"), null)
         assertEquals(before[0].copy(title = "Отчёт за год"), repo.get(ids[0])!!.copy(updatedAt = before[0].updatedAt))
+
+        // A countdown moved since comes back to its moment, not to half an hour after it.
+        repo.update(repo.get(ids[2])!!.copy(dueAt = at + 86_400_000L))
+        Ics.import(repo, file, null)
+        assertEquals(null to at, repo.get(ids[2])!!.let { it.startAt to it.dueAt })
     }
 }
