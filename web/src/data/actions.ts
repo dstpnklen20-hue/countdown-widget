@@ -1,13 +1,14 @@
 import { splitListName } from "../domain/listIcon";
 import type { LocalDate } from "../core/date";
-import { plusDays, toEpochDay } from "../core/date";
+import { daysBetween, plusDays, toEpochDay } from "../core/date";
 import { QuickAddParser } from "../core/quickAdd";
-import { toRRule } from "../core/repeatRule";
+import { parseRule, toRRule } from "../core/repeatRule";
 import { type Due, allDayDue, dueDay, nowMinute, timedDue, todayDate } from "../domain/dates";
-import { type SeriesScope, atOccurrence, deleteFromSeries, editSeries } from "../domain/series";
-import { type FilterKey, nextOccurrence } from "../domain/tasks";
+import { type SeriesScope, atOccurrence, deleteFromSeries, editSeries, movedRule } from "../domain/series";
+import { type FilterKey, durationMinutes, nextOccurrence, skippedDays, toExDates } from "../domain/tasks";
 import {
-  type CalendarLayer, type ChecklistItem, type Folder, type Section, type Habit, INBOX_ID, PERSONAL_CALENDAR_ID, type Reminder, type Task, type TaskList,
+  type Tag,
+  type CalendarLayer, type ChecklistItem, type Kind, type Tables, type Folder, type Section, type Habit, INBOX_ID, PERSONAL_CALENDAR_ID, type Reminder, type Task, type TaskList,
   blank, newId, now,
 } from "./model";
 
@@ -25,6 +26,34 @@ import type { Rows } from "./store";
  */
 export class Actions {
   constructor(private store: Rows) {}
+
+  /** How long tasks lasted before they lost their time (unplanned, or put into the all-day row), to give it back. */
+  private lengths = new Map<string, number>();
+
+  /**
+   * How to undo the change of the row [before] made just now: only the columns it changed go back,
+   * so what was edited since (here or on the phone) stays.
+   */
+  private undoOf<K extends Kind>(kind: K, before: Tables[K]): () => void {
+    const id = kind === "task_tags" ? "" : (before as { id: string }).id;
+    const after = this.store.get(kind, id) as Record<string, unknown> | undefined;
+    const was = before as unknown as Record<string, unknown>;
+    const changed = after ? Object.keys(was).filter((n) => n !== "updatedAt" && was[n] !== after[n]) : [];
+    return () => {
+      const row = this.store.get(kind, id) as Record<string, unknown> | undefined;
+      if (!row || !changed.length) return;
+      this.store.put(kind, { ...row, ...Object.fromEntries(changed.map((n) => [n, was[n]])) } as unknown as Tables[K]);
+    };
+  }
+
+  /**
+   * Takes back rows an undone action had created. They are not wiped but left as deleted rows, so
+   * other devices drop them too; created "at 0", they don't show in the trash (see inTrash).
+   */
+  private takeBack(ids: string[]): void {
+    const rows = this.store.all("tasks").filter((t) => ids.includes(t.id) || (t.parentId != null && ids.includes(t.parentId)));
+    if (rows.length) this.store.put("tasks", ...rows.map((t) => ({ ...t, deleted: 1 as const, createdAt: 0 })));
+  }
 
   private maxSort(kind: "tasks" | "task_lists" | "habits" | "checklist_items", filter: (r: any) => boolean = () => true): number {
     let max = 0;
@@ -59,23 +88,30 @@ export class Actions {
    */
   quickAdd(text: string, filter: FilterKey, sectionId: string | null = null): Task | null {
     if (!text.trim()) return null;
-    const parsed = new QuickAddParser(todayDate(), nowMinute()).parse(text);
+    const parsed = new QuickAddParser(todayDate(), nowMinute()).parse(text, true);
     const lists = this.store.live("task_lists");
-    const listId = (parsed.listName && lists.find((l) => splitListName(l.name).text.toLowerCase() === parsed.listName!.toLowerCase() || l.name.toLowerCase() === parsed.listName!.toLowerCase())?.id)
-      ?? (filter.startsWith("list:") ? filter.slice(5) : INBOX_ID);
+    const named = parsed.listName ? this.listNamed(parsed.listName) : undefined;
+    const listId = named?.id
+      ?? (filter.startsWith("list:") && lists.some((l) => l.id === filter.slice(5)) ? filter.slice(5) : INBOX_ID);
     let due: Due | null = parsed.date ? (parsed.time != null ? timedDue(parsed.date, parsed.time) : allDayDue(parsed.date)) : null;
     if (!due) {
       if (filter === "today" || filter === "week") due = allDayDue(todayDate());
       else if (filter === "tomorrow") due = allDayDue(plusDays(todayDate(), 1));
     }
+    // "с 15 до 17" or "2 часа": the task lasts from its start to its end.
+    const length = parsed.time == null ? null
+      : parsed.endTime != null ? (parsed.endTime - parsed.time + 1440) % 1440 || null : parsed.durationMinutes;
+    const lasts = due && !due.isAllDay && length != null && length < 1440 ? length : null;
     const filterTag = filter.startsWith("tag:") ? this.store.get("tags", filter.slice(4))?.name : undefined;
     const task = this.createTask(
       {
-        title: parsed.title || text.trim(),
+        // A list there is no such: its name stays in the title rather than vanish.
+        title: [parsed.title, parsed.listName && !named ? `~${parsed.listName}` : ""].filter(Boolean).join(" ") || text.trim(),
         listId,
         sectionId: sectionId && this.store.get("sections", sectionId)?.listId === listId ? sectionId : null,
         priority: parsed.priority ?? 0,
-        dueAt: due?.at ?? null,
+        startAt: lasts != null || parsed.endDate ? due!.at : null,
+        dueAt: due ? (parsed.endDate ? allDayDue(parsed.endDate).at : due.at + (lasts ?? 0) * 60_000) : null,
         isAllDay: due?.isAllDay ? 1 : 0,
         timeZone: due?.timeZone ?? null,
         repeatRule: parsed.repeat ? toRRule(parsed.repeat) : null,
@@ -87,56 +123,123 @@ export class Actions {
     return task;
   }
 
-  update(task: Task): void {
-    this.store.put("tasks", task);
+  /** The live list called [name], with or without the emoji of its icon. */
+  listNamed(name: string): TaskList | undefined {
+    const n = name.toLowerCase();
+    return this.store.live("task_lists").find((l) => splitListName(l.name).text.toLowerCase() === n || l.name.toLowerCase() === n);
   }
 
-  /** A new date and time; a task that lasts a while starts then and keeps its length (TaskDetailViewModel.setDue). */
-  setDue(task: Task, due: Due | null, keepLength: number | null): void {
+  /** Saves the edited task; returns how to undo exactly this edit. */
+  update(task: Task): () => void {
+    const before = this.store.get("tasks", task.id);
+    this.store.put("tasks", task);
+    return before ? this.undoOf("tasks", before) : () => {};
+  }
+
+  /** The length the task had before it lost its time in this tab, else null. */
+  lastLength(taskId: string): number | null {
+    return this.lengths.get(taskId) ?? null;
+  }
+
+  /**
+   * A new date and time; a task that lasts a while starts then and keeps its length (TaskDetailViewModel.setDue).
+   * Without a date there is nothing to repeat from: the repeat goes too. Returns how to undo it.
+   */
+  setDue(task: Task, due: Due | null, keepLength: number | null): () => void {
     let next: Task;
+    const had = durationMinutes(task);
+    if (had != null && (!due || due.isAllDay)) this.lengths.set(task.id, had);
     if (due && !due.isAllDay && keepLength != null) {
       next = { ...task, startAt: due.at, dueAt: due.at + keepLength * 60_000, isAllDay: 0, timeZone: due.timeZone };
     } else {
       next = { ...task, startAt: null, dueAt: due?.at ?? null, isAllDay: due?.isAllDay ? 1 : 0, timeZone: due?.timeZone ?? null };
+      if (!due) next = { ...next, repeatRule: null, exDates: null };
     }
-    this.update(next);
+    // "Every Monday" put on a Wednesday goes on on Wednesdays; a rule with several weekdays stays as it is.
+    const from = dueDay(task), to = dueDay(next);
+    if (next.repeatRule && from && to && from !== to && (parseRule(next.repeatRule)?.byDay.length ?? 0) <= 1) {
+      const days = daysBetween(from, to);
+      next = { ...next, repeatRule: movedRule(next.repeatRule, days, to), exDates: toExDates([...skippedDays(task)].map((d) => plusDays(d, days))) };
+    }
+    const undos = [this.update(next)];
+    if (due?.isAllDay && !task.isAllDay) undos.push(this.wholeDays(task.id));
     // Like TickTick: giving a task a time switches on an "at time" reminder by default.
     if (due && !due.isAllDay && !this.reminders(task.id).length) this.addReminder(task.id, 0);
+    return () => undos.forEach((undo) => undo());
+  }
+
+  /** Reminders of a task that lost its time count in days: "15 minutes before" becomes "on the day". */
+  private wholeDays(taskId: string): () => void {
+    const undos: (() => void)[] = [];
+    const seen = new Set<number>();
+    for (const r of this.reminders(taskId)) {
+      if (r.absoluteAt != null) continue;
+      const offset = Math.floor(Math.max(r.offsetMinutes ?? 0, 0) / 1440) * 1440;
+      if (offset !== r.offsetMinutes || seen.has(offset)) {
+        this.store.put("reminders", { ...r, offsetMinutes: offset, deleted: seen.has(offset) ? 1 : 0 });
+        undos.push(this.undoOf("reminders", r));
+      }
+      seen.add(offset);
+    }
+    return () => undos.forEach((undo) => undo());
   }
 
   /**
-   * Completing a repeating task keeps it open and moves it to the next occurrence; a completed copy
-   * is stored for history (TaskRepository.setDone).
+   * Completing a repeating task keeps it open and moves it to the next occurrence, its checklist and
+   * subtasks open again; a completed copy (with the tags and the checklist as they were) is stored
+   * for history (TaskRepository.setDone). Returns how to undo it.
    */
   setDone(task: Task, done: boolean, status: "DONE" | "WONT_DO" = "DONE"): () => void {
     const at = now();
-    const back = () => this.update(task);
-    if (!done) {
-      this.update({ ...task, status: "OPEN", completedAt: null });
-      return back;
-    }
+    if (!done) return this.update({ ...task, status: "OPEN", completedAt: null });
     const next = nextOccurrence(task, at);
-    if (!next) {
-      this.update({ ...task, status, completedAt: at });
-      return back;
-    }
-    const [copy] = this.store.put("tasks",
-      { ...task, id: newId(), status, completedAt: at, repeatRule: null, exDates: null, displayMode: "NORMAL", createdAt: at, updatedAt: at },
+    if (!next) return this.update({ ...task, status, completedAt: at });
+    // The copy's id says which occurrence it is, so one ticked off on two devices offline is one copy.
+    const known = nameUuid(`done:${task.id}:${task.dueAt}`);
+    const taken = this.store.get("tasks", known);
+    const id = taken && !taken.deleted ? newId() : known;
+    const before = this.store.get("tasks", task.id) ?? task;
+    this.store.put("tasks",
+      { ...task, id, status, completedAt: at, repeatRule: null, exDates: null, displayMode: "NORMAL", createdAt: at, updatedAt: at },
       next);
-    const checked = this.checklist(task.id).filter((c) => c.checked);
-    if (checked.length) this.store.put("checklist_items", ...checked.map((c) => ({ ...c, checked: 0 as const })));
+    const undos = [this.undoOf("tasks", before)];
+    const tags = this.tagNames(task.id);
+    if (tags.length) this.setTags(id, tags);
+    const items = this.checklist(task.id);
+    if (items.length) {
+      this.store.put("checklist_items", ...items.map((c) =>
+        blank.checklistItem({ id: nameUuid(`${id}:${c.id}`), taskId: id, title: c.title, sortOrder: c.sortOrder, checked: c.checked })));
+    }
+    const checked = items.filter((c) => c.checked);
+    if (checked.length) {
+      this.store.put("checklist_items", ...checked.map((c) => ({ ...c, checked: 0 as const })));
+      undos.push(...checked.map((c) => this.undoOf("checklist_items", c)));
+    }
+    const subtasks = this.store.live("tasks").filter((t) => t.parentId === task.id && t.status !== "OPEN");
+    if (subtasks.length) {
+      this.store.put("tasks", ...subtasks.map((t) => ({ ...t, status: "OPEN" as const, completedAt: null })));
+      undos.push(...subtasks.map((t) => this.undoOf("tasks", t)));
+    }
     // Undo: the series goes back to this occurrence and the completed copy goes away.
     return () => {
-      back();
-      void this.store.purge("tasks", [copy.id]);
-      if (checked.length) this.store.put("checklist_items", ...checked);
+      for (const undo of undos) undo();
+      this.takeBack([id]);
     };
   }
 
-  /** Moves the task and its subtasks to the trash. */
-  delete(task: Task): void {
+  /** Undoes a [duplicate] (or any other task just made): it goes without a trace in the trash. */
+  uncreate(taskId: string): void {
+    this.takeBack([taskId]);
+  }
+
+  /** Moves the task and its subtasks to the trash; returns how to undo it. */
+  delete(task: Task): () => void {
     const rows = this.store.all("tasks").filter((t) => (t.id === task.id || t.parentId === task.id) && !t.deleted);
     this.store.put("tasks", ...rows.map((t) => ({ ...t, deleted: 1 as const })));
+    return () => {
+      const back = rows.map((t) => ({ ...(this.store.get("tasks", t.id) ?? t), deleted: 0 as const }));
+      if (back.length) this.store.put("tasks", ...back);
+    };
   }
 
   /** Back from the trash, with the subtasks deleted with it; into Inbox if its list is gone too. */
@@ -208,6 +311,16 @@ export class Actions {
       const task = this.store.get("tasks", taskId);
       if (task) this.update(task);
     }
+  }
+
+  updateTag(tag: Tag): void {
+    this.store.put("tags", tag);
+  }
+
+  /** Removes the tag; its tasks stay. Returns how to undo it. */
+  deleteTag(tag: Tag): () => void {
+    this.store.put("tags", { ...tag, deleted: 1 });
+    return this.undoOf("tags", tag);
   }
 
   reminders(taskId: string): Reminder[] {
@@ -345,20 +458,25 @@ export class Actions {
    * Saves an event from the editor (TaskRepository.saveEvent): a new one ([master] null), or the
    * occurrence of [master] due on [occurrence] for the [scope] the user chose. Rows the change
    * creates get [reminders]; a changed series gets them too. Returns the id of the row that now
-   * holds the edited occurrence.
+   * holds the edited occurrence; [undone] gets how to undo it.
    */
-  saveEvent(edited: Task, reminders: ReminderSpec[], master?: Task, occurrence?: LocalDate, scope: SeriesScope = "ALL"): string {
+  saveEvent(edited: Task, reminders: ReminderSpec[], master?: Task, occurrence?: LocalDate, scope: SeriesScope = "ALL", undone?: (undo: () => void) => void): string {
     if (!master) {
       const [created] = this.store.put("tasks", { ...edited, sortOrder: this.maxSort("tasks") + 1 });
       this.setReminders(created.id, reminders);
+      undone?.(() => this.takeBack([created.id]));
       return created.id;
     }
+    const before = this.store.get("tasks", master.id) ?? master;
+    const hadReminders = this.reminders(master.id).filter((r) => r.absoluteAt == null).map((r) => ({ offsetMinutes: r.offsetMinutes ?? 0, kind: r.kind }));
+    const createdIds: string[] = [];
     const change = editSeries(master, occurrence ?? dueDay(master) ?? todayDate(), edited, scope, now());
     let resultId = edited.id;
     for (const row of change.save) {
       if (!this.store.get("tasks", row.id)) {
         this.store.put("tasks", { ...row, sortOrder: this.maxSort("tasks") + 1 });
         this.setReminders(row.id, reminders);
+        createdIds.push(row.id);
         resultId = row.id;
       } else {
         this.store.put("tasks", row);
@@ -366,6 +484,12 @@ export class Actions {
       }
     }
     if (master.repeatRule == null || scope === "ALL") resultId = master.id;
+    const undo = this.undoOf("tasks", before);
+    undone?.(() => {
+      this.takeBack(createdIds);
+      undo();
+      if (!createdIds.length) this.setReminders(master.id, hadReminders);
+    });
     return resultId;
   }
 
@@ -375,14 +499,17 @@ export class Actions {
    */
   deleteEvent(master: Task, occurrence: LocalDate, scope: SeriesScope): () => void {
     const change = deleteFromSeries(master, occurrence, scope);
+    const before = this.store.get("tasks", master.id) ?? master;
     for (const row of change.save) this.store.put("tasks", row);
+    const undo = change.save.length ? this.undoOf("tasks", before) : null;
     const ids = new Set(change.delete);
-    const rows = this.store.all("tasks").filter((t) => !t.deleted && (ids.has(t.id) || (t.seriesId != null && ids.has(t.seriesId))));
+    const rows = this.store.all("tasks").filter((t) => !t.deleted &&
+      (ids.has(t.id) || (t.seriesId != null && ids.has(t.seriesId) && (!!t.isEvent || t.status === "OPEN")) || (t.parentId != null && ids.has(t.parentId))));
     if (rows.length) this.store.put("tasks", ...rows.map((t) => ({ ...t, deleted: 1 as const })));
     return () => {
       const back = rows.map((r) => ({ ...(this.store.get("tasks", r.id) ?? r), deleted: 0 as const }));
       if (back.length) this.store.put("tasks", ...back);
-      if (change.save.length) this.store.put("tasks", { ...master, updatedAt: this.store.get("tasks", master.id)?.updatedAt ?? master.updatedAt });
+      undo?.();
     };
   }
 
@@ -394,6 +521,7 @@ export class Actions {
   moveOccurrence(master: Task, occurrence: LocalDate, edited: Task, scope: SeriesScope): () => void {
     // The nearest occurrence takes what is already ticked along; the series starts the next one afresh.
     const nearest = scope === "ONE" && occurrence === dueDay(master);
+    const before = this.store.get("tasks", master.id) ?? master;
     const change = editSeries(master, occurrence, edited, scope, now());
     const created: string[] = [];
     for (const row of change.save) {
@@ -407,12 +535,12 @@ export class Actions {
     // As with any task that gets a time: a reminder at that time.
     const moved = change.save[change.save.length - 1];
     if (master.isAllDay && !moved.isAllDay && !this.reminders(moved.id).length) this.addReminder(moved.id, 0);
+    const undo = this.undoOf("tasks", before);
     const ticked = nearest && created.length ? this.checklist(master.id).filter((c) => c.checked) : [];
     if (ticked.length) this.store.put("checklist_items", ...ticked.map((c) => ({ ...c, checked: 0 as const })));
     return () => {
-      const gone = this.store.all("tasks").filter((t) => !t.deleted && (created.includes(t.id) || (t.parentId != null && created.includes(t.parentId))));
-      if (gone.length) this.store.put("tasks", ...gone.map((t) => ({ ...t, deleted: 1 as const })));
-      this.store.put("tasks", { ...master, updatedAt: this.store.get("tasks", master.id)?.updatedAt ?? master.updatedAt });
+      this.takeBack(created);
+      undo();
       if (ticked.length) this.store.put("checklist_items", ...ticked.map((c) => ({ ...c, updatedAt: this.store.get("checklist_items", c.id)?.updatedAt ?? c.updatedAt })));
     };
   }
@@ -437,38 +565,42 @@ export class Actions {
     }
   }
 
-  /** Stores what an .ics file holds; an entry seen before (same UID) is updated (Ics.import). Returns how many. */
+  /**
+   * Stores what an .ics file holds; an entry seen before (same UID, or one saved from here) is
+   * updated: what a file can't say (its list, colour, priority...) stays (Ics.import). Returns how many.
+   */
   importIcs(items: IcsItem[], calendarId: string | null): number {
     for (const item of items) {
-      const task = { ...item.task, calendarId: item.task.isEvent ? calendarId : null };
-      const existing = this.store.get("tasks", task.id);
+      const existing = this.store.get("tasks", item.task.id);
+      const read = item.task;
+      const task: Task = existing
+        ? {
+          ...existing, title: read.title, content: read.content, location: read.location, startAt: read.startAt, dueAt: read.dueAt, isAllDay: read.isAllDay,
+          timeZone: read.timeZone, repeatRule: read.repeatRule, exDates: read.exDates, deleted: 0,
+          ...(read.isEvent || (read.status === "OPEN") === (existing.status === "OPEN") ? {} : { status: read.status, completedAt: read.completedAt }),
+        }
+        : { ...read, calendarId: read.isEvent ? calendarId : null };
       const specs = item.reminders.map((m) => ({ offsetMinutes: m, kind: "NOTIFY" as const }));
       if (task.isEvent) {
-        this.saveEvent(existing ? { ...task, createdAt: existing.createdAt, updatedAt: existing.updatedAt } : task, specs, existing);
+        this.saveEvent(task, specs, existing);
       } else if (!existing) {
         this.createTask(task);
         for (const m of item.reminders) this.addReminder(task.id, m);
       } else {
-        this.update({ ...task, createdAt: existing.createdAt, sortOrder: existing.sortOrder, updatedAt: existing.updatedAt });
+        this.update(task);
       }
     }
     return items.length;
   }
 
-  /** A copy of the task (an event as it is on [occurrence] when given), with its reminders, tags and checklist. */
+  /** A copy of the task (an event as it is on [occurrence] when given), with its reminders, tags, checklist and subtasks. */
   duplicate(task: Task, occurrence?: LocalDate): Task {
     const source = occurrence && task.repeatRule ? { ...atOccurrence(task, occurrence), repeatRule: null, exDates: null } : task;
     const at = now();
     const [copy] = this.store.put("tasks", {
       ...source, id: newId(), status: "OPEN", completedAt: null, seriesId: null, sortOrder: this.maxSort("tasks") + 1, createdAt: at, updatedAt: at,
     });
-    this.setReminders(copy.id, this.reminders(task.id).map((r) => ({ offsetMinutes: r.offsetMinutes ?? 0, kind: r.kind })));
-    const tags = this.tagNames(task.id);
-    if (tags.length) this.setTags(copy.id, tags);
-    const items = this.checklist(task.id);
-    if (items.length) {
-      this.store.put("checklist_items", ...items.map((c) => blank.checklistItem({ taskId: copy.id, title: c.title, sortOrder: c.sortOrder })));
-    }
+    this.copyParts(task.id, copy.id, false);
     return copy;
   }
 

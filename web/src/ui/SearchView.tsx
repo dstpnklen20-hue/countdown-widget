@@ -2,14 +2,15 @@ import { useMemo, useState } from "react";
 import { type Task } from "../data/model";
 import { type SearchKind, type SearchPeriod, SEARCH_KINDS, SEARCH_PERIODS, search } from "../domain/search";
 import { Empty } from "./common";
-import { useData, useLocal, useNow, useToday } from "./context";
+import { useData, useDone, useLocal, useNow, useToday } from "./context";
 import { formatEventSpan } from "./format";
 import { Icon } from "./icons";
 import { TaskRow, rowProps, useStable } from "./TaskListView";
 
 /** Search over tasks and events: title, notes and place (SearchScreen + CalendarSearch in the app). */
 export function SearchView({ onOpen, onBack }: { onOpen: (t: Task) => void; onBack: () => void }) {
-  const { store, actions, toast } = useData();
+  const { store } = useData();
+  const toggle = useStable(useDone());
   const today = useToday();
   const now = useNow();
   const [text, setText] = useState("");
@@ -20,7 +21,13 @@ export function SearchView({ onOpen, onBack }: { onOpen: (t: Task) => void; onBa
   const [more, setMore] = useState(false);
 
   const found = useMemo(
-    () => search(store.live("tasks"), { text, without, kind, period }, today).slice(0, 300),
+    () => {
+      const tags = store.index("task_tags", "taskId"), items = store.index("checklist_items", "taskId");
+      return search(store.live("tasks"), { text, without, kind, period }, today, (t) => [
+        ...(tags.get(t.id) ?? []).map((l) => store.get("tags", l.tagId)).filter((x) => x && !x.deleted).map((x) => `#${x!.name}`),
+        ...(items.get(t.id) ?? []).map((i) => i.title),
+      ].join("\n")).slice(0, 300);
+    },
     [store.version, text, without, kind, period, today], // eslint-disable-line react-hooks/exhaustive-deps
   );
   const remember = () => {
@@ -28,18 +35,13 @@ export function SearchView({ onOpen, onBack }: { onOpen: (t: Task) => void; onBa
     if (q) setRecent([q, ...recent.filter((r) => r !== q)].slice(0, 8));
   };
   const open = useStable((t: Task) => { remember(); onOpen(t); });
-  const toggle = useStable((t: Task) => {
-    const undo = actions.setDone(t, t.status === "OPEN");
-    if (t.status === "OPEN") toast({ text: `«${t.title}» выполнена`, undo });
-  });
-
   return (
     <>
       <div className="main-head">
         <button className="icon-btn" aria-label="Назад" onClick={onBack}><Icon name="back" /></button>
         <div className="quick" style={{ flex: 1, margin: 0 }}>
           <Icon name="search" color="var(--muted)" />
-          <input autoFocus value={text} placeholder="Поиск задач и событий" aria-label="Поиск" onChange={(e) => setText(e.target.value)}
+          <input autoFocus value={text} placeholder="Название, заметка, место, тег или пункт списка" aria-label="Поиск" onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && remember()} />
           {text && <button className="icon-btn" aria-label="Очистить" onClick={() => setText("")}><Icon name="close" size={18} /></button>}
         </div>
@@ -81,6 +83,6 @@ export function SearchView({ onOpen, onBack }: { onOpen: (t: Task) => void; onBa
 function Highlight({ text, query }: { text: string; query: string }) {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return <>{text}</>;
-  const re = new RegExp(`(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "gi");
+  const re = new RegExp(`(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[её]/g, "[её]")).join("|")})`, "gi");
   return <>{text.split(re).map((part, i) => (i % 2 ? <mark key={i}>{part}</mark> : part))}</>;
 }

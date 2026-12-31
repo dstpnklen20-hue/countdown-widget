@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
-import { cssColor, type Folder, INBOX_ID, type TaskList } from "../data/model";
+import { cssColor, type Folder, INBOX_ID, type Tag, type TaskList } from "../data/model";
 import { splitListName } from "../domain/listIcon";
-import { type FilterKey, SMART, matches } from "../domain/tasks";
+import { type FilterKey, SMART, listRows, matches } from "../domain/tasks";
 import { Dialog, MenuButton, NameDialog, Swatches } from "./common";
 import { useData, useLocal, useToday } from "./context";
 import { Icon } from "./icons";
@@ -9,7 +9,7 @@ import { Icon } from "./icons";
 /** Ready icons for a list; any other emoji can be typed at the start of the name. */
 const LIST_ICONS = ["🏠", "💼", "📚", "🎓", "🛒", "💪", "🏃", "🍎", "💰", "✈️", "🎯", "💡", "🎮", "🎵", "🎬", "❤️", "🐾", "🌱", "🚗", "🔧", "📝", "📅", "⭐", "🧘"];
 
-type DialogState = null | { kind: "list"; list: TaskList | null; folderId?: string | null } | { kind: "folder"; folder: Folder | null };
+type DialogState = null | { kind: "list"; list: TaskList | null; folderId?: string | null } | { kind: "folder"; folder: Folder | null } | { kind: "tag"; tag: Tag };
 
 /** Smart lists, folders with the user's lists, and tags, like the app's drawer (AppDrawer.kt). */
 export function Sidebar({ open, filter, onFilter, onTrash }: {
@@ -25,12 +25,12 @@ export function Sidebar({ open, filter, onFilter, onTrash }: {
   const tags = store.live("tags").sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
 
   const counts = useMemo(() => {
-    const tasks = store.live("tasks").filter((t) => !t.parentId && t.status === "OPEN");
+    const live = store.live("tasks"), alive = store.live("task_lists");
     const tagLinks = new Map<string, Set<string>>();
     for (const l of store.live("task_tags")) tagLinks.set(l.taskId, (tagLinks.get(l.taskId) ?? new Set()).add(l.tagId));
     const cache = new Map<FilterKey, number>();
     return (f: FilterKey) => {
-      if (!cache.has(f)) cache.set(f, tasks.filter((t) => matches(f, t, tagLinks.get(t.id) ?? new Set(), today)).length);
+      if (!cache.has(f)) cache.set(f, listRows(f, live, alive).filter((t) => t.status === "OPEN" && matches(f, t, tagLinks.get(t.id) ?? new Set(), today)).length);
       return cache.get(f)!;
     };
   }, [store.version, today]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -44,7 +44,7 @@ export function Sidebar({ open, filter, onFilter, onTrash }: {
           {icon ? <span className="list-emoji" aria-hidden="true">{icon}</span>
             : l.viewMode === "KANBAN" ? <Icon name="kanban" size={16} color={cssColor(l.color) ?? "var(--faint)"} />
               : <span className="dot" style={{ background: cssColor(l.color) ?? "var(--faint)" }} />}
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{text}</span>
+          <span className="side-name">{text}</span>
           <span className="count">{counts(key) || ""}</span>
         </button>
         <MenuButton label={`Список «${l.name}»`} items={[
@@ -87,8 +87,8 @@ export function Sidebar({ open, filter, onFilter, onTrash }: {
             <div style={{ display: "flex", alignItems: "center" }}>
               <button className="side-item" onClick={() => setCollapsed(shut ? collapsed.filter((x) => x !== f.id) : [...collapsed, f.id])} aria-expanded={!shut}>
                 <Icon name="folder" size={18} color="var(--muted)" />
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{f.name}</span>
-                <span className="count"><Icon name={shut ? "right" : "left"} size={14} /></span>
+                <span className="side-name">{f.name}</span>
+                <span className="count"><Icon name={shut ? "right" : "down"} size={14} /></span>
               </button>
               <MenuButton label={`Папка «${f.name}»`} items={[
                 { label: "Новый список в папке", icon: "plus", onClick: () => setDialog({ kind: "list", list: null, folderId: f.id }) },
@@ -113,11 +113,23 @@ export function Sidebar({ open, filter, onFilter, onTrash }: {
       {tags.map((t) => {
         const key: FilterKey = `tag:${t.id}`;
         return (
-          <button key={t.id} className={`side-item ${filter === key ? "active" : ""}`} onClick={() => onFilter(key)}>
-            <Icon name="tag" size={18} color={cssColor(t.color)} />
-            {t.name}
-            <span className="count">{counts(key) || ""}</span>
-          </button>
+          <div key={t.id} style={{ display: "flex", alignItems: "center" }}>
+            <button className={`side-item ${filter === key ? "active" : ""}`} onClick={() => onFilter(key)}>
+              <Icon name="tag" size={18} color={cssColor(t.color)} />
+              <span className="side-name">{t.name}</span>
+              <span className="count">{counts(key) || ""}</span>
+            </button>
+            <MenuButton label={`Тег «${t.name}»`} items={[
+              { label: "Изменить", icon: "edit", onClick: () => setDialog({ kind: "tag", tag: t }) },
+              {
+                label: "Удалить", icon: "trash", danger: true, onClick: () => {
+                  const undo = actions.deleteTag(t);
+                  if (filter === key) onFilter("inbox");
+                  toast({ text: `Тег «${t.name}» удалён, задачи остались`, undo });
+                },
+              },
+            ]} />
+          </div>
         );
       })}
 
@@ -129,6 +141,15 @@ export function Sidebar({ open, filter, onFilter, onTrash }: {
           onSave={(name, color, folderId) => {
             if (dialog.list) actions.updateList({ ...dialog.list, name, color, folderId });
             else onFilter(`list:${actions.createList(name, color, folderId).id}`);
+          }} />
+      )}
+      {dialog?.kind === "tag" && (
+        <NameDialog title="Тег" withColor initial={dialog.tag.name} initialColor={dialog.tag.color} onClose={() => setDialog(null)}
+          onSave={(typed, color) => {
+            const name = typed.replace(/^#+/, "").trim().replace(/\s+/g, "_");
+            if (!name) return;
+            if (tags.some((t) => t.id !== dialog.tag.id && t.name.toLowerCase() === name.toLowerCase())) return toast({ text: `Тег «${name}» уже есть` });
+            actions.updateTag({ ...dialog.tag, name, color });
           }} />
       )}
       {dialog?.kind === "folder" && (

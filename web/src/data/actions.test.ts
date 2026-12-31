@@ -3,7 +3,8 @@ import { plusDays } from "../core/date";
 import { allDayDue, dueDay, timedDue, todayDate } from "../domain/dates";
 import { matches } from "../domain/tasks";
 import { Actions } from "./actions";
-import { type Kind, type Tables, blank, idOf } from "./model";
+import { nameUuid } from "./ics";
+import { type Kind, type Tables, blank, idOf, inTrash } from "./model";
 import type { Rows } from "./store";
 
 /** The rows in memory, the way the page's Store keeps them. */
@@ -114,4 +115,80 @@ test("quick add finds a list by its name without the icon", () => {
   const list = actions.createList("🏠 Дом", null, null);
   expect(actions.quickAdd("Полить цветы ~Дом", "inbox")!.listId).toBe(list.id);
   expect(actions.quickAdd("Убрать ~🏠 Дом", "inbox")!.title).toContain("Убрать");
+});
+
+const at = (hour: number, day = today) => timedDue(day, hour * 60).at;
+
+test("undoing a tick keeps what was written after it", () => {
+  const store = memory();
+  const actions = new Actions(store);
+  const task = actions.createTask({ title: "Бумаги" });
+  const undo = actions.setDone(task, true);
+  actions.update({ ...store.get("tasks", task.id)!, content: "адрес" });
+  undo();
+  const back = store.get("tasks", task.id)!;
+  expect([back.status, back.completedAt, back.content]).toEqual(["OPEN", null, "адрес"]);
+});
+
+test("a repeating task goes on with open subtasks; its done copy is one on every device and undo leaves no trace", () => {
+  const store = memory();
+  const actions = new Actions(store);
+  const task = actions.createTask({ title: "Уборка", dueAt: at(23), repeatRule: "FREQ=DAILY" }, ["дом"]);
+  actions.addSubtask(task, "кухня");
+  const sub = store.live("tasks").find((t) => t.parentId === task.id)!;
+  actions.setDone(sub, true);
+  const undo = actions.setDone(store.get("tasks", task.id)!, true);
+  expect(store.get("tasks", sub.id)!.status).toBe("OPEN");
+  const copy = store.live("tasks").find((t) => t.status === "DONE")!;
+  expect(copy.id).toBe(nameUuid(`done:${task.id}:${at(23)}`));
+  expect(actions.tagNames(copy.id)).toEqual(["дом"]);
+  undo();
+  expect(store.get("tasks", task.id)!.dueAt).toBe(at(23));
+  expect(store.get("tasks", sub.id)!.status).toBe("DONE");
+  expect(store.all("tasks").filter((t) => t.id === copy.id && (inTrash(t) || !t.deleted))).toEqual([]);
+});
+
+test("quick add: a dead list, a range of time, days in a row, a list that isn't there", () => {
+  const store = memory();
+  const actions = new Actions(store);
+  actions.ensureBasics();
+  const list = actions.createList("Дача", null);
+  actions.deleteList(list);
+  expect(actions.quickAdd("Чемодан", `list:${list.id}`)!.listId).toBe("inbox");
+  const tomorrow = plusDays(today, 1);
+  const meeting = actions.quickAdd("завтра с 15 до 17 совещание", "inbox")!;
+  expect([meeting.startAt, meeting.dueAt]).toEqual([at(15, tomorrow), at(17, tomorrow)]);
+  expect(meeting.title.toLowerCase()).toBe("совещание");
+  expect(actions.quickAdd("Варить яйца 10 минут", "inbox")!.title).toBe("Варить яйца 10 минут");
+  expect(actions.quickAdd("врач ~Дом", "inbox")!.title).toBe("врач ~Дом");
+});
+
+test("a task that ran to a whole day and back remembers its length", () => {
+  const store = memory();
+  const actions = new Actions(store);
+  const task = actions.createTask({ title: "Врач", startAt: at(15), dueAt: at(15) + 90 * 60_000 });
+  actions.setDue(task, allDayDue(today), null);
+  expect(actions.lastLength(task.id)).toBe(90);
+});
+
+test("the copy of a task has its subtasks; undone, it is not in the trash", () => {
+  const store = memory();
+  const actions = new Actions(store);
+  const task = actions.createTask({ title: "Поездка" });
+  actions.addSubtask(task, "Билеты");
+  const copy = actions.duplicate(task);
+  expect(store.live("tasks").filter((t) => t.parentId === copy.id).map((t) => t.title)).toEqual(["Билеты"]);
+  actions.uncreate(copy.id);
+  expect(store.live("tasks")).toHaveLength(2);
+  expect(store.all("tasks").filter(inTrash)).toEqual([]);
+});
+
+test("a deleted tag comes back on the same tasks", () => {
+  const store = memory();
+  const actions = new Actions(store);
+  const task = actions.createTask({ title: "Отчёт" }, ["работа"]);
+  const undo = actions.deleteTag(store.live("tags")[0]);
+  expect(actions.tagNames(task.id)).toEqual([]);
+  undo();
+  expect(actions.tagNames(task.id)).toEqual(["работа"]);
 });

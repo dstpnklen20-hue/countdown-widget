@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { type LocalDate, dayOfWeek, formatTime, lengthOfMonth, parseTime, parts, plusDays, plusMonths, toEpochDay, withDayOfMonth } from "../core/date";
-import { blank, cssColor, type Habit } from "../data/model";
+import { type LocalDate, dayOfWeek, formatTime, lengthOfMonth, parts, plusDays, plusMonths, toEpochDay, withDayOfMonth } from "../core/date";
+import { blank, cssColor, type Habit, type HabitCheckIn } from "../data/model";
 import { habitDays, habitDaysCode, habitStats, isScheduled } from "../domain/habits";
-import { Dialog, Empty, MenuButton, Swatches } from "./common";
+import { Dialog, Empty, MenuButton, NumberField, Swatches, TimeField } from "./common";
 import { useData, useToday } from "./context";
 import { MONTHS_NOM, WEEKDAYS_SHORT } from "./format";
 import { Icon } from "./icons";
@@ -20,9 +20,10 @@ export function HabitsView() {
   const week = Array.from({ length: 7 }, (_, i) => plusDays(today, i - 6));
   const checkins = store.index("habit_checkins", "habitId");
   const countsOf = (id: string) => {
-    const counts = new Map<number, number>();
-    for (const c of checkins.get(id) ?? []) counts.set(c.day, Math.max(counts.get(c.day) ?? 0, c.count));
-    return counts;
+    // The same day marked on two devices is two rows: the newest one says how it is.
+    const newest = new Map<number, HabitCheckIn>();
+    for (const c of checkins.get(id) ?? []) if (c.updatedAt > (newest.get(c.day)?.updatedAt ?? -1)) newest.set(c.day, c);
+    return new Map([...newest].map(([day, c]) => [day, c.count]));
   };
   const toggle = (h: Habit, d: LocalDate) => {
     const count = actions.checkIn(h.id, d)?.deleted ? 0 : actions.checkIn(h.id, d)?.count ?? 0;
@@ -67,7 +68,8 @@ export function HabitsView() {
                       style={on && cssColor(h.color) ? { background: cssColor(h.color), borderColor: cssColor(h.color) } : undefined}
                       title={`${WEEKDAYS_SHORT[dayOfWeek(d) - 1]}, ${parts(d)[2]}${h.goal > 1 ? ` — ${count}/${h.goal}` : ""}`}
                       onClick={() => toggle(h, d)}>
-                      {h.goal > 1 && !on && count > 0 ? count : parts(d)[2]}
+                      <span className="hw">{WEEKDAYS_SHORT[dayOfWeek(d) - 1]}</span>
+                      {h.goal > 1 && !on && count > 0 ? `${count}/${h.goal}` : parts(d)[2]}
                     </button>
                   );
                 })}
@@ -177,19 +179,17 @@ function HabitDialog({ habit, isNew, onClose }: { habit: Habit; isNew: boolean; 
       <div className="form">
         <input className="field" autoFocus placeholder="Название" value={h.name} onChange={(e) => setH({ ...h, name: e.target.value })} onKeyDown={(e) => e.key === "Enter" && save()} />
         <div className="prop">{EMOJIS.map((e) => (
-          <button key={e} className={`chip ${h.emoji === e ? "on" : ""}`} style={{ fontSize: 18 }} onClick={() => setH({ ...h, emoji: e })}>{e}</button>
+          <button key={e} className={`chip ${h.emoji === e ? "on" : ""}`} style={{ fontSize: 18 }} aria-label={`Значок ${e}`} aria-pressed={h.emoji === e} onClick={() => setH({ ...h, emoji: e })}>{e}</button>
         ))}</div>
         <div className="muted small">Дни (ничего не выбрано — каждый день)</div>
         <div className="prop">{[1, 2, 3, 4, 5, 6, 7].map((d) => (
           <button key={d} className={`hday ${!everyDay && days.has(d) ? "on" : ""}`} onClick={() => toggleDay(d)}>{WEEKDAYS_SHORT[d - 1]}</button>
         ))}</div>
         <label className="row">Цель в день:
-          <input className="field" type="number" min={1} max={50} style={{ width: 80 }} value={h.goal}
-            onChange={(e) => setH({ ...h, goal: Math.max(1, Math.min(50, Number(e.target.value) || 1)) })} />
+          <NumberField label="Цель в день" min={1} max={50} style={{ width: 80 }} value={h.goal} onChange={(goal) => setH({ ...h, goal })} />
         </label>
         <label className="row">Напоминание:
-          <input className="field" type="time" style={{ width: "auto" }} value={h.reminderMinute != null ? formatTime(h.reminderMinute) : ""}
-            onChange={(e) => setH({ ...h, reminderMinute: e.target.value ? parseTime(e.target.value) : null })} />
+          <TimeField label="Время напоминания" style={{ width: "auto" }} value={h.reminderMinute} onChange={(m) => setH({ ...h, reminderMinute: m })} />
           {h.reminderMinute != null && <button className="btn ghost small" onClick={() => setH({ ...h, reminderMinute: null })}>Без напоминания</button>}
         </label>
         <Swatches value={h.color} onChange={(c) => setH({ ...h, color: c })} />

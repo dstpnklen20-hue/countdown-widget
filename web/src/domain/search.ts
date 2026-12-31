@@ -26,20 +26,23 @@ export interface Query {
   period?: SearchPeriod;
 }
 
-const words = (s: string) => s.toLowerCase().split(/[ \t\n,]+/).filter(Boolean);
+/** Lower case, and "ё" as "е": people type either. */
+const plain = (s: string) => s.toLowerCase().replace(/ё/g, "е");
+const words = (s: string) => plain(s).split(/[ \t\n,]+/).filter(Boolean);
 
 /**
  * Entries matching [q]: those whose title has every word first, then notes-only matches; open
- * ones before completed; then by date (dateless last).
+ * ones before completed; then by date (dateless last). [extra] is what else a task is found by:
+ * its tags (with "#") and checklist.
  */
-export function search(tasks: Task[], q: Query, today: LocalDate): Task[] {
+export function search(tasks: Task[], q: Query, today: LocalDate, extra: (t: Task) => string = () => ""): Task[] {
   const want = words(q.text);
   const not = words(q.without ?? "");
   if (!want.length) return [];
   const kind = q.kind ?? "ALL";
   const period = q.period ?? "ANY";
   const found = tasks.filter((t) => {
-    const text = [t.title, t.content, t.location ?? ""].join("\n").toLowerCase();
+    const text = plain([t.title, t.content, t.location ?? "", extra(t)].join("\n"));
     if (!want.every((w) => text.includes(w)) || not.some((w) => text.includes(w))) return false;
     const event = !!t.isEvent || isCountdown(t);
     if (kind === "EVENTS" && !event) return false;
@@ -55,7 +58,7 @@ export function search(tasks: Task[], q: Query, today: LocalDate): Task[] {
       case "YEAR": return day != null && parts(day)[0] === parts(today)[0];
     }
   });
-  const inTitle = (t: Task) => want.every((w) => t.title.toLowerCase().includes(w));
+  const inTitle = (t: Task) => want.every((w) => plain(t.title).includes(w));
   return found.sort((a, b) =>
     Number(isDone(a)) - Number(isDone(b)) ||
     Number(!inTitle(a)) - Number(!inTitle(b)) ||

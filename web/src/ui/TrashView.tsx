@@ -3,17 +3,25 @@ import { Empty } from "./common";
 import { formatDay } from "./format";
 import { Icon } from "./icons";
 import { localDateOf } from "../domain/dates";
+import { plural } from "../core/repeatText";
+import { INBOX_ID, inTrash, type Task } from "../data/model";
 
 /** Deleted tasks and events; subtasks only while their parent is alive (they come back with it). */
 export function TrashView({ onBack }: { onBack: () => void }) {
   const { store, actions, toast } = useData();
   const today = useToday();
-  const deleted = store.all("tasks").filter((t) => t.deleted && !(t.parentId && store.get("tasks", t.parentId)?.deleted))
+  const deleted = store.all("tasks").filter((t) => inTrash(t) && !(t.parentId && store.get("tasks", t.parentId)?.deleted))
     .sort((a, b) => b.updatedAt - a.updatedAt);
   const emptyTrash = async () => {
-    if (!confirm(`Удалить навсегда ${deleted.length} записей? Это не отменить.`)) return;
+    if (!confirm(`Удалить навсегда ${deleted.length} ${plural(deleted.length, "запись", "записи", "записей")}? Это не отменить.`)) return;
     await actions.purge(deleted);
     toast({ text: "Корзина очищена" });
+  };
+  const restore = (t: Task) => {
+    const list = store.get("task_lists", t.listId);
+    actions.restore(t);
+    const moved = !t.isEvent && t.listId !== INBOX_ID && (!list || list.deleted) ? " во «Входящие»: её списка больше нет" : "";
+    toast({ text: `${t.isEvent ? "Событие" : "Задача"} «${t.title}» ${t.isEvent ? "восстановлено" : "восстановлена"}${moved}` });
   };
   return (
     <>
@@ -31,7 +39,7 @@ export function TrashView({ onBack }: { onBack: () => void }) {
             <Icon name={t.isEvent ? "event" : "tasks"} size={18} color="var(--faint)" />
             <span className="title">{t.title || "(без названия)"}</span>
             <span className="meta">удалено {formatDay(localDateOf(t.updatedAt), today).toLowerCase()}</span>
-            <button className="btn ghost" onClick={() => { actions.restore(t); toast({ text: `«${t.title}» восстановлена` }); }}>
+            <button className="btn ghost" onClick={() => restore(t)}>
               <Icon name="restore" size={16} />Вернуть
             </button>
             <button className="icon-btn" title="Удалить навсегда" aria-label="Удалить навсегда"

@@ -170,3 +170,25 @@ test("a weekly series moved to another day repeats on that day", () => {
   const following = days(editSeries(master, next, at(master, plusDays(next, 2), 9, 10), "FOLLOWING", 1).save, plusDays(monday, 28));
   expect([...following.keys()].sort()).toEqual([monday, "2026-10-14", "2026-10-28"]);
 });
+
+test("a daily series begun years ago still goes on, with its skipped days", () => {
+  const old = plusDays(monday, -1500);
+  const master = { ...at(daily(), old, 9, 10), exDates: plusDays(monday, 1) };
+  const shown = days([master]);
+  expect(shown.size).toBe(6);
+  expect(shown.has(plusDays(monday, 1))).toBe(false);
+});
+
+test("'the last Thursday' moved to the next day goes on on that weekday", () => {
+  const thursday = "2026-10-29";
+  const master = at(daily("FREQ=MONTHLY;BYDAY=-1TH"), thursday, 12, 13);
+  const moved = shifted(master, thursday, 1440, 1440);
+  const [saved] = editSeries(master, thursday, moved, "ALL", 1).save;
+  expect(saved.repeatRule).toMatch(/BYDAY=(-1|5)FR/);
+});
+
+test("deleting the nearest repeat of a task goes on to the next one", () => {
+  const task = { ...daily(), isEvent: 0 as const };
+  const change = deleteFromSeries(task, monday, "ONE");
+  expect(change.save.filter((t) => !t.deleted).map((t) => dueDay(t))).toEqual([plusDays(monday, 1)]);
+});

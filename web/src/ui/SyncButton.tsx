@@ -8,7 +8,7 @@ import { Icon } from "./icons";
  * [onlyProblems]: shows nothing while all is well (the calendar's toolbar, where the rail is hidden).
  */
 export function SyncButton({ onlyProblems }: { onlyProblems?: boolean }) {
-  const { store } = useContext(Ctx);
+  const { store, toast } = useContext(Ctx);
   const s = useSyncStatus();
   const [asked, setAsked] = useState(false);
   const problem = s.state === "offline" || s.state === "error";
@@ -23,7 +23,14 @@ export function SyncButton({ onlyProblems }: { onlyProblems?: boolean }) {
     <button className={`icon-btn sync-btn ${s.state === "error" ? "error" : problem ? "warn" : busy ? "busy" : "ok"}`} title={title} aria-label={title}
       onClick={() => {
         setAsked(true);
-        void store.sync().finally(() => setAsked(false));
+        void store.sync().finally(() => {
+          setAsked(false);
+          // A phone has no tooltip to read: what is wrong is said when the icon is pressed.
+          const now = store.status;
+          if (now.state === "offline") toast({ text: `Нет связи: изменения сохранены в браузере${now.pending ? ` (${now.pending})` : ""} и уйдут, когда она появится` });
+          else if (now.state === "error") toast({ text: `Не синхронизировано${now.message ? `: ${now.message}` : ""}` });
+          else if (problem) toast({ text: "Всё синхронизировано" });
+        });
       }}>
       <Icon name={problem ? "cloudOff" : busy ? "sync" : "cloudDone"} size={20} />
     </button>

@@ -1,11 +1,15 @@
 import { type Kind, KINDS, type Tables, idOf, stampAfter } from "./model";
+import { mergeRows, sameRow } from "./merge";
 import { type RemoteRecord, type Session, SyncApi, SyncError, refresh } from "./supabase";
 
 /**
  * This browser's copy of the account's records, kept like the app keeps its database
  * (data/sync/SyncEngine.kt): pull what the server stored since the last pull (with a minute of
- * overlap), merge "newer updatedAt wins", push local edits right away. A copy and the edits not
- * yet sent are cached in IndexedDB, so the page opens at once and survives going offline.
+ * overlap), merge "newer updatedAt wins", push local edits right away. An edit not yet sent keeps
+ * the version it was made from: when another device changed the same row meanwhile, the two are
+ * merged column by column (merge.ts), so neither edit is lost. A copy and the edits not yet sent are
+ * cached in IndexedDB, so the page opens at once and survives going offline; the last second of
+ * edits is also in localStorage (the journal), which a reload can't outrun.
  * Other tabs of the same account hear about every edit at once (BroadcastChannel).
  */
 export type SyncState = "loading" | "idle" | "syncing" | "offline" | "error";
@@ -52,13 +56,18 @@ export interface SessionKeeper {
   save(s: Session | null): void;
 }
 
-type TabMessage = { type: "put"; records: RemoteRecord[] } | { type: "purge"; kind: Kind; ids: string[] };
+/** An edit on its way: [base] is the version it was made from, null for a new row. */
+interface PendingEdit extends RemoteRecord { base?: Record<string, unknown> | null }
+
+interface Journal { pending: PendingEdit[]; deletes: string[] }
+
+type TabMessage = { type: "put"; records: PendingEdit[] } | { type: "purge"; kind: Kind; ids: string[] };
 
 const key = (kind: string, id: string) => `${kind}|${id}`;
 
 export class Store implements Rows {
   private rows: RowMaps = emptyMaps();
-  private pending = new Map<string, RemoteRecord>();
+  private pending = new Map<string, PendingEdit>();
   /** "kind|id" of records to remove from the server for good. */
   private pendingDeletes = new Set<string>();
   private pulledUpTo: string | null = null;
@@ -74,8 +83,16 @@ export class Store implements Rows {
   private stopped = false;
   /** Bumped by start and stop, so a start that was stopped meanwhile does not carry on. */
   private generation = 0;
+  /** Signed out: the copy is gone and must not come back. */
+  private forgotten = false;
   /** Something changed since the cache was last written. */
   private dirty = false;
+  /** Edits not yet in the IndexedDB copy, written to localStorage at once. */
+  private unsaved = new Set<string>();
+  private unsavedDeletes = new Set<string>();
+  /** Journals of earlier pages (as text), dropped once what they hold is in the IndexedDB copy. */
+  private adopted = new Map<string, string>();
+  private journalId = Math.random().toString(36).slice(2, 10);
   private refreshing: Promise<Session> | null = null;
   private channel: BroadcastChannel | null = null;
   /** Bumped on every change of the rows; caches below are valid for one revision. */
@@ -205,21 +222,25 @@ export class Store implements Rows {
    */
   put<K extends Kind>(kind: K, ...rows: Tables[K][]): Tables[K][] {
     const out: Tables[K][] = [];
-    const records: RemoteRecord[] = [];
+    const records: PendingEdit[] = [];
     for (const row of rows) {
       const id = idOf(kind, row);
       const stored = this.rows[kind].get(id) as { updatedAt?: number } | undefined;
       const stamped = { ...row, updatedAt: stampAfter(Math.max(row.updatedAt ?? 0, stored?.updatedAt ?? 0)) } as Tables[K];
       this.rows[kind].set(id, stamped);
-      const rec: RemoteRecord = {
+      const waiting = this.pending.get(key(kind, id));
+      const rec: PendingEdit = {
         kind, id, updatedAt: stamped.updatedAt, deleted: !!(stamped as { deleted: number }).deleted, data: stamped as unknown as Record<string, unknown>,
+        base: waiting ? waiting.base ?? null : (stored as Record<string, unknown> | undefined) ?? null,
       };
       this.pending.set(key(kind, id), rec);
+      this.unsaved.add(key(kind, id));
       records.push(rec);
       out.push(stamped);
     }
     if (!records.length) return out;
     this.touch();
+    this.writeJournal();
     this.tell({ type: "put", records });
     this.setStatus({});
     this.scheduleFlush(300);
@@ -251,7 +272,11 @@ export class Store implements Rows {
   async purge(kind: Kind, ids: string[]): Promise<void> {
     if (!ids.length) return;
     this.drop(kind, ids);
-    for (const id of ids) this.pendingDeletes.add(key(kind, id));
+    for (const id of ids) {
+      this.pendingDeletes.add(key(kind, id));
+      this.unsavedDeletes.add(key(kind, id));
+    }
+    this.writeJournal();
     this.tell({ type: "purge", kind, ids });
     this.setStatus({});
     this.scheduleSave();
@@ -262,6 +287,7 @@ export class Store implements Rows {
     for (const id of ids) {
       this.rows[kind].delete(id);
       this.pending.delete(key(kind, id));
+      this.unsaved.delete(key(kind, id));
     }
     this.touch();
   }
@@ -281,9 +307,14 @@ export class Store implements Rows {
     if (msg.type === "put") {
       let changed = false;
       for (const rec of msg.records) {
-        if (!this.merge(rec)) continue;
+        const map = this.rows[rec.kind as Kind] as Map<string, { updatedAt: number }> | undefined;
+        const mine = map?.get(rec.id);
+        if (!map || (mine && mine.updatedAt >= rec.updatedAt)) continue;
+        map.set(rec.id, rec.data as never);
+        this.touch();
         changed = true;
-        this.pending.set(key(rec.kind, rec.id), rec);
+        const waiting = this.pending.get(key(rec.kind, rec.id));
+        this.pending.set(key(rec.kind, rec.id), waiting ? { ...rec, base: waiting.base } : rec);
       }
       if (changed) {
         this.setStatus({});
@@ -339,7 +370,8 @@ export class Store implements Rows {
   /** The tab may be closed next: write the copy now and try to send what is left. */
   private onHide = () => {
     if (this.dirty) void this.saveCache();
-    if (this.pending.size) void this.sync();
+    // The page may be gone before an answer comes: send first, ask later.
+    if (this.pending.size) void this.sync(true);
   };
 
   private scheduleFlush(ms: number) {
@@ -356,8 +388,11 @@ export class Store implements Rows {
     }, 1_000);
   }
 
-  /** Push, then pull; runs one at a time (a request during a run makes one more run). */
-  async sync(): Promise<void> {
+  /**
+   * Pull, then push, so an edit goes out merged with what other devices changed meanwhile; runs one
+   * at a time (a request during a run makes one more run).
+   */
+  async sync(pushFirst = false): Promise<void> {
     if (this.stopped) return;
     if (this.running) {
       this.again = true;
@@ -368,8 +403,9 @@ export class Store implements Rows {
     try {
       do {
         this.again = false;
-        await this.push();
+        if (pushFirst) await this.push();
         await this.pull();
+        await this.push();
       } while (this.again && !this.stopped);
       if (Date.now() - this.reconciledAt > RECONCILE_MS) await this.reconcile();
       this.retryMs = 0;
@@ -422,7 +458,9 @@ export class Store implements Rows {
       // An edit made while sending stays pending (it has a newer stamp).
       for (const rec of chunk) {
         const k = key(rec.kind, rec.id);
-        if (this.pending.get(k)?.updatedAt === rec.updatedAt) this.pending.delete(k);
+        const waiting = this.pending.get(k);
+        if (waiting?.updatedAt === rec.updatedAt) this.pending.delete(k);
+        else if (waiting) this.pending.set(k, { ...waiting, base: rec.data });
       }
     }
     this.dirty = true;
@@ -480,16 +518,40 @@ export class Store implements Rows {
     if (this.pending.size) await this.push();
   }
 
-  /** Last write wins, as on the phones. */
+  /**
+   * Takes a row from the server: the newer version wins, as on the phones. A row with an edit
+   * waiting here is merged with it instead, when the server's version is not the one it was made from.
+   */
   private merge(rec: RemoteRecord): boolean {
     const kind = rec.kind as Kind;
-    const map = this.rows[kind];
+    const map = this.rows[kind] as Map<string, { updatedAt: number }> | undefined;
     if (!map) return false; // a table this page does not know yet
-    const local = map.get(rec.id) as { updatedAt: number } | undefined;
+    const local = map.get(rec.id);
+    const k = key(kind, rec.id);
+    const waiting = this.pending.get(k);
+    if (local && waiting?.base) {
+      if (rec.updatedAt <= Number(waiting.base.updatedAt) || rec.updatedAt === local.updatedAt) return false;
+      const remote = normalize(rec.data);
+      const merged = mergeRows(kind, waiting.base, local as unknown as Record<string, unknown>, remote, this.goalOf(kind, remote));
+      if (sameRow(merged, remote)) {
+        this.pending.delete(k);
+        map.set(rec.id, remote as never);
+      } else {
+        map.set(rec.id, merged as never);
+        this.pending.set(k, { kind, id: rec.id, updatedAt: Number(merged.updatedAt), deleted: !!merged.deleted, data: merged, base: remote });
+      }
+      this.touch();
+      return true;
+    }
     if (local && local.updatedAt >= rec.updatedAt) return false;
     map.set(rec.id, normalize(rec.data) as never);
+    this.pending.delete(k);
     this.touch();
     return true;
+  }
+
+  private goalOf(kind: Kind, row: Record<string, unknown>): number {
+    return kind === "habit_checkins" ? this.rows.habits.get(String(row.habitId))?.goal ?? 0 : 0;
   }
 
   // --- Cache (IndexedDB) ---
@@ -498,9 +560,71 @@ export class Store implements Rows {
     return `account:${this.session.userId}`;
   }
 
+  // --- The journal (localStorage): edits the IndexedDB copy doesn't have yet ---
+
+  private journalPrefix() {
+    return `tiktak.journal.${this.session.userId}.`;
+  }
+
+  /** Written before [put] returns: a reload right after an edit finds it here. */
+  private writeJournal() {
+    try {
+      const name = this.journalPrefix() + this.journalId;
+      const pending = [...this.unsaved].map((k) => this.pending.get(k)).filter((r) => r != null);
+      if (!pending.length && !this.unsavedDeletes.size) localStorage.removeItem(name);
+      else localStorage.setItem(name, JSON.stringify({ pending, deletes: [...this.unsavedDeletes] } satisfies Journal));
+    } catch {
+      // Too much for localStorage (a big import) or no storage at all: the copy is written now instead.
+      void this.saveCache();
+    }
+  }
+
+  private readJournals() {
+    try {
+      const names = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)!).filter((n) => n?.startsWith(this.journalPrefix()));
+      for (const name of names) {
+        if (name.endsWith(this.journalId)) continue;
+        const text = localStorage.getItem(name);
+        if (!text) continue;
+        this.adopted.set(name, text);
+        const j = JSON.parse(text) as Journal;
+        for (const rec of j.pending) {
+          const map = this.rows[rec.kind as Kind] as Map<string, { updatedAt: number }> | undefined;
+          const mine = map?.get(rec.id);
+          if (!map || (mine && mine.updatedAt >= rec.updatedAt)) continue;
+          map.set(rec.id, rec.data as never);
+          this.pending.set(key(rec.kind, rec.id), rec);
+          this.dirty = true;
+        }
+        for (const k of j.deletes) {
+          const i = k.indexOf("|");
+          this.rows[k.slice(0, i) as Kind]?.delete(k.slice(i + 1));
+          this.pending.delete(k);
+          this.pendingDeletes.add(k);
+          this.dirty = true;
+        }
+        this.rev++;
+      }
+    } catch { /* unreadable: the copy in IndexedDB is all there is */ }
+  }
+
+  private dropAdopted() {
+    try {
+      for (const [name, text] of this.adopted) if (localStorage.getItem(name) === text) localStorage.removeItem(name);
+    } catch { /* no storage */ }
+    this.adopted.clear();
+  }
+
   private async loadCache() {
+    await this.readCache();
+    this.readJournals();
+    this.status = { ...this.status, pending: this.pending.size };
+    if (this.adopted.size) await this.saveCache();
+  }
+
+  private async readCache() {
     const saved = await idbGet<{
-      rows: Record<string, [string, unknown][]>; pulledUpTo: string | null; pending: RemoteRecord[]; deletes?: string[]; reconciledAt?: number;
+      rows: Record<string, [string, unknown][]>; pulledUpTo: string | null; pending: PendingEdit[]; deletes?: string[]; reconciledAt?: number;
     }>(this.cacheKey());
     if (!saved) return;
     // Merged, not replaced: an edit made while the cache was loading is newer and stays.
@@ -519,21 +643,32 @@ export class Store implements Rows {
     for (const k of saved.deletes ?? []) this.pendingDeletes.add(k);
     this.reconciledAt = saved.reconciledAt ?? 0;
     this.rev++;
-    this.status = { ...this.status, pending: this.pending.size };
   }
 
   private async saveCache() {
     clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
     this.dirty = false;
+    if (this.forgotten) return;
+    const written = [...this.unsaved].map((k) => [k, this.pending.get(k)?.updatedAt] as const);
+    const removed = [...this.unsavedDeletes];
     const rows = Object.fromEntries(KINDS.map((k) => [k, [...this.rows[k].entries()]]));
-    await idbSet(this.cacheKey(), {
+    const ok = await idbSet(this.cacheKey(), {
       rows, pulledUpTo: this.pulledUpTo, pending: [...this.pending.values()], deletes: [...this.pendingDeletes], reconciledAt: this.reconciledAt,
     });
+    if (!ok || this.forgotten) return;
+    for (const [k, at] of written) if (this.pending.get(k)?.updatedAt === at) this.unsaved.delete(k);
+    for (const k of removed) this.unsavedDeletes.delete(k);
+    if (written.length || removed.length) this.writeJournal();
+    this.dropAdopted();
   }
 
-  /** Forgets this browser's copy (on sign-out). */
+  /** Forgets this browser's copy (on sign-out); nothing is written after that. */
   async clearCache() {
+    this.forgotten = true;
+    try {
+      for (const name of Object.keys(localStorage)) if (name.startsWith(this.journalPrefix())) localStorage.removeItem(name);
+    } catch { /* no storage */ }
     clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
     this.dirty = false;
@@ -571,7 +706,7 @@ async function idbGet<T>(key: string): Promise<T | undefined> {
   }
 }
 
-async function idbSet(key: string, value: unknown): Promise<void> {
+async function idbSet(key: string, value: unknown): Promise<boolean> {
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
@@ -581,7 +716,9 @@ async function idbSet(key: string, value: unknown): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+    return true;
   } catch {
     // Private windows may refuse storage: the page still works, just without the cache.
+    return false;
   }
 }

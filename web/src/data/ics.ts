@@ -71,7 +71,11 @@ function parseLine(line: string): Prop | null {
   return { name: head[0].toUpperCase(), params, value: line.slice(colon + 1) };
 }
 
-const unescape = (s: string) => s.replace(/\\[nN]/g, "\n").replace(/\\,/g, ",").replace(/\\;/g, ";").replace(/\\\\/g, "\\");
+/** One pass over the pairs, so the "n" of "C:\\new" (written with two backslashes) is not a line break. */
+const unescape = (s: string) => s.replace(/\\([nN,;\\])/g, (_, c: string) => (c === "n" || c === "N" ? "\n" : c));
+
+/** Our own files name an entry by its id. */
+const OWN_UID = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})@tiktak$/i;
 
 interface When { at: number; allDay: boolean; date: LocalDate }
 
@@ -107,7 +111,7 @@ function toItem(props: Prop[], alarms: number[], event: boolean, zone: string): 
   const uid = one("UID")?.value ?? crypto.randomUUID();
   const title = (one("SUMMARY") ? unescape(one("SUMMARY")!.value).trim() : "") || "(Без названия)";
   // The same id as the app gives this UID, so a file imported on both stays one entry.
-  const id = nameUuid(`ics:${uid}`);
+  const id = OWN_UID.exec(uid.trim())?.[1].toLowerCase() ?? nameUuid(`ics:${uid}`);
   const parsedRule = parseRule(one("RRULE")?.value);
   const repeatRule = parsedRule ? toRRule(parsedRule) : null;
   const content = one("DESCRIPTION") ? unescape(one("DESCRIPTION")!.value) : "";
@@ -116,9 +120,10 @@ function toItem(props: Prop[], alarms: number[], event: boolean, zone: string): 
     const dueProp = one("DUE") ?? one("DTSTART");
     const due = dueProp ? parseWhen(dueProp, zone) : null;
     const done = one("STATUS")?.value === "COMPLETED";
+    const begin = one("DUE") && one("DTSTART") ? parseWhen(one("DTSTART")!, zone) : null;
     return {
       task: blank.task({
-        id, title, content, dueAt: due?.at ?? null, isAllDay: due?.allDay ? 1 : 0, timeZone: zone, repeatRule,
+        id, title, content, startAt: begin && due && begin.at < due.at ? begin.at : null, dueAt: due?.at ?? null, isAllDay: due?.allDay ? 1 : 0, timeZone: zone, repeatRule,
         status: done ? "DONE" : "OPEN", completedAt: done ? Date.now() : null,
       }),
       reminders: alarms,
@@ -199,6 +204,7 @@ export function writeIcs(items: IcsItem[], zone: string = deviceZone()): string 
         line(`DTEND:${utc(due > start ? due : start + 30 * 60_000)}`);
       }
     } else {
+      if (start < due) line(t.isAllDay ? `DTSTART;VALUE=DATE:${basic(localDateOf(start, zone))}` : `DTSTART:${utc(start)}`);
       line(t.isAllDay ? `DUE;VALUE=DATE:${basic(dueDay(t, zone) ?? localDateOf(Date.now(), zone))}` : `DUE:${utc(due)}`);
       line("STATUS:" + (isDone(t) ? "COMPLETED" : "NEEDS-ACTION"));
     }

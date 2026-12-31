@@ -1,5 +1,5 @@
 import { DateTime } from "luxon";
-import type { LocalDate, LocalTime } from "../core/date";
+import { type LocalDate, type LocalTime, daysBetween } from "../core/date";
 import type { Task } from "../data/model";
 
 /** Port of domain/Dates.kt. The browser's zone plays the role of the phone's zone. */
@@ -71,4 +71,15 @@ const dueDays = new WeakMap<object, { zone: string; dueAt: number; day: LocalDat
 /** The day [ms] falls on for an entry: all-day ones in their own zone. */
 export function dayOf(task: Pick<Task, "isAllDay" | "timeZone">, ms: number): LocalDate {
   return localDateOf(ms, task.isAllDay ? validZone(task.timeZone) ?? zone() : zone());
+}
+
+/**
+ * How many days the day of a timed entry in its own zone is after its day here (-1, 0 or 1): a
+ * repeat's weekdays and skipped days (exDates) are days of its own zone. 0 unless travelling.
+ */
+export function seriesOffset(task: Pick<Task, "dueAt" | "isAllDay" | "timeZone">, deviceZone: string = zone()): number {
+  if (task.dueAt == null || task.isAllDay) return 0;
+  const own = validZone(task.timeZone);
+  if (!own || own === deviceZone) return 0;
+  return daysBetween(localDateOf(task.dueAt, deviceZone), localDateOf(task.dueAt, own));
 }

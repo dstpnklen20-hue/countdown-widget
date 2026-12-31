@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { cssColor, INBOX_ID, type Task } from "../data/model";
 import { dueDay } from "../domain/dates";
 import { splitListName } from "../domain/listIcon";
-import { isCountdown, isDone } from "../domain/tasks";
-import { useData, useLocal, useToday } from "./context";
+import { isCountdown, isDone, withHome } from "../domain/tasks";
+import { useData, useDone, useLocal, useToday } from "./context";
 import { Check } from "./common";
 import { PRIORITY_CATEGORY, formatDay } from "./format";
 import { Icon } from "./icons";
@@ -12,6 +12,8 @@ import { Icon } from "./icons";
 export const TASK_DRAG = "text/x-tiktak-task";
 /** Set beside [TASK_DRAG] when the task comes from the calendar (the day of its occurrence): the panel takes it back. */
 export const FROM_CALENDAR = "text/x-tiktak-from-calendar";
+/** Set beside them: the day of the part that was picked up, for something lasting several days. */
+export const GRABBED = "text/x-tiktak-grabbed";
 
 type GroupBy = "list" | "tag" | "priority";
 type Scope = "undated" | "unplanned" | "all";
@@ -25,7 +27,8 @@ interface Group { key: string; title: string; icon?: string | null; color?: stri
  * those with a day but no time already wait in the all-day row; "Без времени" adds them here too.
  */
 export function ArrangePanel({ onOpen, onClose, onUnplan }: { onOpen: (t: Task, at: DOMRect) => void; onClose: () => void; onUnplan: (taskId: string) => void }) {
-  const { store, actions, toast } = useData();
+  const { store } = useData();
+  const toggleDone = useDone();
   const today = useToday();
   const [by, setBy] = useLocal<GroupBy>("arrange.by", "list");
   const [scope, setScope] = useLocal<Scope>("arrange.scope", "undated");
@@ -41,7 +44,7 @@ export function ArrangePanel({ onOpen, onClose, onUnplan }: { onOpen: (t: Task, 
 
   const groups = useMemo((): Group[] => {
     const hidden = new Set(hiddenLists);
-    const open = store.live("tasks").filter((t) => !t.parentId && !isDone(t) && !t.isEvent && !isCountdown(t) && !hidden.has(t.listId) &&
+    const open = withHome(store.live("tasks"), lists).filter((t) => !t.parentId && !isDone(t) && !t.isEvent && !isCountdown(t) && !hidden.has(t.listId) &&
       (scope === "all" || t.dueAt == null || (scope === "unplanned" && !!t.isAllDay)))
       .sort((a, b) => a.sortOrder - b.sortOrder);
     if (by === "list") {
@@ -75,13 +78,13 @@ export function ArrangePanel({ onOpen, onClose, onUnplan }: { onOpen: (t: Task, 
           title={depth === 0 ? "Перетащите на нужное время" : t.title}
           onDragStart={(e) => { e.dataTransfer.setData(TASK_DRAG, t.id); e.dataTransfer.effectAllowed = "move"; }}
           onClick={(ev) => onOpen(t, ev.currentTarget.getBoundingClientRect())}>
-          <Check done={false} priority={t.priority} onToggle={() => toast({ text: `«${t.title}» выполнена`, undo: actions.setDone(t, true) })} />
+          <Check done={false} priority={t.priority} onToggle={() => toggleDone(t)} />
           <span className="arr-title">{t.title || "(без названия)"}</span>
           {day && <span className="arr-day">{formatDay(day, today)}</span>}
           {subs.length > 0 && (
             <button className="arr-more" aria-label={open ? "Свернуть подзадачи" : "Показать подзадачи"} aria-expanded={open}
               onClick={(e) => { e.stopPropagation(); setExpanded(open ? expanded.filter((x) => x !== t.id) : [...expanded, t.id]); }}>
-              <Icon name={open ? "left" : "right"} size={14} />
+              <Icon name={open ? "down" : "right"} size={14} />
             </button>
           )}
         </div>
@@ -144,7 +147,7 @@ export function ArrangePanel({ onOpen, onClose, onUnplan }: { onOpen: (t: Task, 
           return (
             <section key={g.key}>
               <button className="group-head" aria-expanded={!shut} onClick={() => setCollapsed(shut ? collapsed.filter((k) => k !== g.key) : [...collapsed, g.key])}>
-                <Icon name={shut ? "right" : "left"} size={14} />
+                <Icon name={shut ? "right" : "down"} size={14} />
                 {g.icon ? <span aria-hidden>{g.icon}</span> : g.color && <span className="arr-dot" style={{ background: g.color }} />}
                 <span className="arr-group">{g.title}</span>
                 <span className="count">{g.tasks.length}</span>
@@ -172,7 +175,7 @@ function ListFilter({ open, setOpen, label, children }: { open: boolean; setOpen
   return (
     <div ref={ref} style={{ position: "relative", flex: 1, minWidth: 0 }}>
       <button className="btn" style={{ width: "100%", justifyContent: "space-between" }} aria-expanded={open} onClick={() => setOpen(!open)}>
-        <span className="arr-group">{label}</span><Icon name="right" size={14} />
+        <span className="arr-group">{label}</span><Icon name="down" size={14} />
       </button>
       {open && <div className="menu" style={{ left: 0, right: 0, top: "100%", maxHeight: 320, overflowY: "auto" }}>{children}</div>}
     </div>

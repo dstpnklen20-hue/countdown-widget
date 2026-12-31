@@ -2,7 +2,7 @@ import { useState } from "react";
 import { type DayOfWeek, type LocalDate, dayOfWeek, lengthOfMonth, parts, plusDays } from "../core/date";
 import { type Freq, type RepeatRule, parseRule, rule as makeRule, toRRule } from "../core/repeatRule";
 import { describe } from "../core/repeatText";
-import { Dialog } from "./common";
+import { DateField, Dialog, NumberField } from "./common";
 import { WEEKDAYS_SHORT } from "./format";
 
 const DAY_ACC = ["понедельник", "вторник", "среду", "четверг", "пятницу", "субботу", "воскресенье"];
@@ -18,6 +18,8 @@ export function repeatPresets(day: LocalDate): { label: string; rule: string | n
   const last = d + 7 > lengthOfMonth(day);
   const n = Math.floor((d - 1) / 7) + 1;
   const ending = ENDINGS[dow - 1];
+  // "во 2-й вторник": spoken "во второй".
+  const at = n === 2 ? "во" : "в";
   return [
     { label: "Не повторять", rule: null },
     { label: "Каждый день", rule: "FREQ=DAILY" },
@@ -26,7 +28,7 @@ export function repeatPresets(day: LocalDate): { label: string; rule: string | n
     { label: `Каждый месяц (${d}-го)`, rule: `FREQ=MONTHLY;BYMONTHDAY=${d}` },
     last
       ? { label: `Каждый месяц в последн${ending === "й" ? "ий" : ending === "ю" ? "юю" : "ее"} ${DAY_ACC[dow - 1]}`, rule: `FREQ=MONTHLY;BYDAY=-1${DAY_CODES[dow - 1]}` }
-      : { label: `Каждый месяц в ${ORDINAL_WORDS[n]}-${ending} ${DAY_ACC[dow - 1]}`, rule: `FREQ=MONTHLY;BYDAY=${n}${DAY_CODES[dow - 1]}` },
+      : { label: `Каждый месяц ${at} ${ORDINAL_WORDS[n]}-${ending} ${DAY_ACC[dow - 1]}`, rule: `FREQ=MONTHLY;BYDAY=${n}${DAY_CODES[dow - 1]}` },
     { label: "Каждый год", rule: "FREQ=YEARLY" },
     ...(d === lengthOfMonth(day) ? [{ label: "Каждый месяц в последний день", rule: "FREQ=MONTHLY;BYMONTHDAY=-1" }] : []),
   ];
@@ -85,8 +87,7 @@ function CustomRepeat({ day, initial, onSave, onClose }: { day: LocalDate; initi
       <div className="form">
         <div className="prop">
           Каждые
-          <input className="field" type="number" min={1} max={99} style={{ width: 70 }} value={interval}
-            onChange={(e) => setInterval(Math.max(1, Math.min(99, Number(e.target.value) || 1)))} />
+          <NumberField min={1} max={99} style={{ width: 70 }} value={interval} label="Через сколько" onChange={setInterval} />
           <div className="seg">
             {([["DAILY", "дни"], ["WEEKLY", "недели"], ["MONTHLY", "месяцы"], ["YEARLY", "годы"]] as [Freq, string][]).map(([f, label]) => (
               <button key={f} className={freq === f ? "on" : ""} onClick={() => setFreq(f)}>{label}</button>
@@ -113,10 +114,8 @@ function CustomRepeat({ day, initial, onSave, onClose }: { day: LocalDate; initi
           <button className={`chip ${endMode === "NEVER" ? "on" : ""}`} onClick={() => setEndMode("NEVER")}>Никогда</button>
           <button className={`chip ${endMode === "COUNT" ? "on" : ""}`} onClick={() => setEndMode("COUNT")}>После N раз</button>
           <button className={`chip ${endMode === "UNTIL" ? "on" : ""}`} onClick={() => setEndMode("UNTIL")}>До даты</button>
-          {endMode === "COUNT" && <input className="field" type="number" min={1} max={999} style={{ width: 80 }} value={count} aria-label="Сколько раз"
-            onChange={(e) => setCount(Math.max(1, Math.min(999, Number(e.target.value) || 1)))} />}
-          {endMode === "UNTIL" && <input className="field" type="date" style={{ width: "auto" }} value={until} aria-label="До даты"
-            onChange={(e) => e.target.value && setUntil(e.target.value)} />}
+          {endMode === "COUNT" && <NumberField min={1} max={999} style={{ width: 80 }} value={count} label="Сколько раз" onChange={setCount} />}
+          {endMode === "UNTIL" && <DateField style={{ width: "auto" }} value={until} label="До даты" onChange={setUntil} />}
         </div>
         <div className="muted small">{describe(build())}</div>
       </div>

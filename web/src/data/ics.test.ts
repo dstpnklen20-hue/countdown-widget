@@ -51,3 +51,10 @@ test("written and read back, an entry stays the same", () => {
   expect(back[2].task.isEvent).toBe(0);
   expect(back[2].task.status).toBe("DONE");
 });
+
+test("the site's own file comes back to the same entries, a task with its length and odd characters", () => {
+  const task = blank.task({ title: "C:\\new, отчёт", startAt: timedDue("2026-10-05", 900).at, dueAt: timedDue("2026-10-05", 990).at });
+  const [item] = parseIcs(writeIcs([{ task, reminders: [] }]), "Europe/Moscow");
+  expect([item.task.id, item.task.title]).toEqual([task.id, task.title]);
+  expect(item.task.dueAt! - item.task.startAt!).toBe(90 * 60_000);
+});

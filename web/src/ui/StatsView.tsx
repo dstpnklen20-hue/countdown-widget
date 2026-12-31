@@ -5,7 +5,7 @@ import { cssColor, PERSONAL_CALENDAR_ID } from "../data/model";
 import { epochAt, localDateOf } from "../domain/dates";
 import { countPerDay, countPerMonth, dayRange, eventMinutesByCalendar, focusMinutesPerDay, focusMinutesPerMonth, minusMonths, monthRange } from "../domain/stats";
 import { useData, useToday } from "./context";
-import { MONTHS_NOM, WEEKDAYS_SHORT, formatDuration } from "./format";
+import { MONTHS_NOM, WEEKDAYS_SHORT, formatDayMonth, formatDuration } from "./format";
 
 const tasksText = (n: number) => `${n} ${plural(n, "задача", "задачи", "задач")}`;
 const ALL_TIME = 0;
@@ -48,7 +48,7 @@ export function StatsView() {
     // A month has no room for 30 captions: Mondays only.
     const labels = range.map((d) => (days <= 7 ? WEEKDAYS_SHORT[dayOfWeek(d) - 1] : dayOfWeek(d) === 1 ? String(parts(d)[2]) : ""));
     return {
-      done: { values: countPerDay(data.completed, from, days), labels, titles: range.map((d) => `${parts(d)[2]} ${MONTHS_NOM[parts(d)[1] - 1].toLowerCase()}`), current: range.indexOf(today) },
+      done: { values: countPerDay(data.completed, from, days), labels, titles: range.map(formatDayMonth), current: range.indexOf(today) },
       focus: { values: focusMinutesPerDay(data.sessions, from, days) },
       doneTitle: "Выполненные задачи", focusTitle: "Минуты фокуса",
     };
@@ -57,7 +57,7 @@ export function StatsView() {
   const focusMs = data.sessions.reduce((a, s) => a + s.durationMs, 0);
   return (
     <>
-      <div className="main-head">
+      <div className="main-head wraps">
         <h1>Статистика</h1>
         <div className="spacer" />
         <div className="seg">

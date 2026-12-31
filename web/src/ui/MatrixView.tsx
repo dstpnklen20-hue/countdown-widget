@@ -1,10 +1,9 @@
 import { useMemo, useState } from "react";
 import { plusDays } from "../core/date";
-import { INBOX_ID, type Task } from "../data/model";
-import { dueDay } from "../domain/dates";
-import { isCountdown, isDone } from "../domain/tasks";
-import { useData, useLocal, useNow, useToday } from "./context";
-import { PRIORITY_CATEGORY, PRIORITY_COLORS, PRIORITY_NAMES } from "./format";
+import type { Task } from "../data/model";
+import { isCountdown, isDone, listRows, taskDay } from "../domain/tasks";
+import { useData, useDone, useLocal, useNow, useToday } from "./context";
+import { PRIORITY_CATEGORY, PRIORITY_COLORS, PRIORITY_NAMES, formatDay } from "./format";
 import { TASK_DRAG } from "./ArrangePanel";
 import { Icon } from "./icons";
 import { MenuButton } from "./common";
@@ -26,26 +25,33 @@ export function MatrixView({ selected, onOpen }: { selected: string | null; onOp
   const [shown, setShown] = useState<number[]>([]);
   const [text, setText] = useState("");
   const open = useStable(onOpen);
-  const done = useStable((t: Task) => actions.setDone(t, true));
+  const done = useStable(useDone());
   const days = PERIODS.find((p) => p.key === period)?.days ?? null;
 
+  const last = days == null ? null : plusDays(today, days);
   const tasks = useMemo(() => {
-    const last = days == null ? null : plusDays(today, days);
-    const lists = new Set([INBOX_ID, ...store.live("task_lists").map((l) => l.id)]);
-    return store.live("tasks").filter((t) => !t.parentId && lists.has(t.listId) && !isDone(t) && !t.isEvent && !isCountdown(t) &&
-      (last == null || ((d) => d != null && d <= last)(dueDay(t))));
+    return listRows("all", store.live("tasks"), store.live("task_lists")).filter((t) => !isDone(t) && !t.isEvent && !isCountdown(t) &&
+      (last == null || ((d) => d != null && d <= last)(taskDay(t))));
   }, [store.version, today, days]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const add = (priority: number) => {
     const t = actions.quickAdd(text, days != null ? "today" : "inbox");
     if (t) actions.update({ ...t, priority });
+    if (t && last != null && (taskDay(t) ?? "9") > last) toast({ text: `«${t.title}» добавлена на ${formatDay(taskDay(t)!, today).toLowerCase()}: это дальше выбранного срока` });
+    stop();
+  };
+  const stop = () => {
     setText("");
     setAdding(null);
+  };
+  const move = (t: Task, priority: number) => {
+    const undo = actions.update({ ...(store.get("tasks", t.id) ?? t), priority });
+    toast({ text: `«${t.title}» → ${PRIORITY_CATEGORY[priority]}`, undo });
   };
 
   return (
     <>
-      <div className="main-head">
+      <div className="main-head wraps">
         <h1>Матрица Эйзенхауэра</h1>
         <div className="spacer" />
         <div className="seg">
@@ -63,10 +69,7 @@ export function MatrixView({ selected, onOpen }: { selected: string | null; onOp
                   e.preventDefault();
                   setOver(null);
                   const t = store.get("tasks", e.dataTransfer.getData(TASK_DRAG));
-                  if (t && t.priority !== p) {
-                    actions.update({ ...t, priority: p });
-                    toast({ text: `«${t.title}» → ${PRIORITY_CATEGORY[p]}`, undo: () => actions.update({ ...t, updatedAt: store.get("tasks", t.id)?.updatedAt ?? t.updatedAt }) });
-                  }
+                  if (t && t.priority !== p) move(t, p);
                 }}>
                 <h3>
                   <span className="dot" style={{ background: PRIORITY_COLORS[p] ?? "var(--faint)" }} />
@@ -77,13 +80,13 @@ export function MatrixView({ selected, onOpen }: { selected: string | null; onOp
                 </h3>
                 {adding === p && (
                   <input className="field" autoFocus value={text} placeholder="Новая задача" onChange={(e) => setText(e.target.value)}
-                    onBlur={() => !text && setAdding(null)} onKeyDown={(e) => { if (e.key === "Enter") add(p); if (e.key === "Escape") setAdding(null); }} />
+                    onBlur={() => !text.trim() && stop()} onKeyDown={(e) => { if (e.key === "Enter") add(p); if (e.key === "Escape") { e.stopPropagation(); e.nativeEvent.stopImmediatePropagation(); stop(); } }} />
                 )}
                 {list.slice(0, shown.includes(p) ? undefined : 100).map((t) => (
                   <div key={t.id} draggable className="kcard" onDragStart={(e) => { e.dataTransfer.setData(TASK_DRAG, t.id); e.dataTransfer.effectAllowed = "move"; }}>
                     <TaskRow {...rowProps(store, t, today, now, true)} selected={selected === t.id} onOpen={open} onToggle={done} />
                     <MenuButton label="Переместить в" icon="matrix" items={[3, 2, 1, 0].filter((q) => q !== t.priority).map((q) => ({
-                      label: PRIORITY_CATEGORY[q], onClick: () => actions.update({ ...t, priority: q }),
+                      label: PRIORITY_CATEGORY[q], onClick: () => move(t, q),
                     }))} />
                   </div>
                 ))}

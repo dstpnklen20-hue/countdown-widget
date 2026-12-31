@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Actions } from "../data/actions";
 import { type SessionKeeper, Store } from "../data/store";
+import type { LocalDate } from "../core/date";
 import { type Session, signIn, signOut, signUp } from "../data/supabase";
-import type { FilterKey } from "../domain/tasks";
-import type { Task } from "../data/model";
+import { type FilterKey } from "../domain/tasks";
+import { plural } from "../core/repeatText";
+import { INBOX_ID, type Task } from "../data/model";
 import { CalendarView } from "./CalendarView";
 import { type AppContext, Ctx, type Toast, useData, useLocal } from "./context";
-import { EntryCard } from "./EntryCard";
+import { EntryCard, cardUnsaved } from "./EntryCard";
+import { useBack } from "./back";
+import { useEscape } from "./common";
 import { EventEditor, type EventDraft } from "./EventEditor";
-import { FocusView, focusOn } from "./FocusView";
+import { FocusView } from "./FocusView";
+import { focusOn, forgetTimer, useTimerWatch } from "./focusTimer";
 import { HabitsView } from "./HabitsView";
 import { Icon } from "./icons";
 import { MatrixView } from "./MatrixView";
@@ -39,11 +44,29 @@ function saveSession(s: Session | null) {
   } catch { /* storage refused: the session lives until the tab closes */ }
 }
 
+/** What this browser remembers of the person who used it; the theme is the computer's. */
+function forgetPerson() {
+  try {
+    for (const name of Object.keys(localStorage)) {
+      if (name.startsWith("tiktak.") && name !== "tiktak.theme" && name !== SESSION_KEY) localStorage.removeItem(name);
+    }
+  } catch { /* no storage */ }
+  forgetTimer();
+}
+
 const keeper: SessionKeeper = { load: loadSession, save: saveSession };
 
 export function App() {
   const [session, setSession] = useState<Session | null>(loadSession);
   useEffect(() => applyTheme(), []);
+  // Signed out, or in as someone else, in another tab: this one follows.
+  useEffect(() => {
+    const other = (e: StorageEvent) => {
+      if (e.key === SESSION_KEY || e.key === null) setSession(loadSession());
+    };
+    window.addEventListener("storage", other);
+    return () => window.removeEventListener("storage", other);
+  }, []);
   const onSession = (s: Session | null) => {
     saveSession(s);
     setSession(s);
@@ -90,6 +113,7 @@ function Login({ onSession }: { onSession: (s: Session) => void }) {
         <button className="btn ghost" type="button" disabled={busy || !email || password.length < 6} onClick={() => void run(true)} style={{ justifyContent: "center" }}>
           Создать аккаунт
         </button>
+        {(!email || password.length < 6) && <div className="muted small" style={{ textAlign: "center" }}>Для нового аккаунта: почта и пароль от 6 символов</div>}
       </form>
     </div>
   );
@@ -124,10 +148,12 @@ function Workspace({ session, onSession }: { session: Session; onSession: (s: Se
   async function logout() {
     // Edits that have not reached the server yet would be lost with this browser's copy.
     if (store.unsent) await store.sync();
-    if (store.unsent && !confirm(`${store.unsent} изменений ещё не отправлены на сервер (нет связи?). Если выйти сейчас, они пропадут. Всё равно выйти?`)) return;
-    await signOut(session);
+    const n = store.unsent;
+    if (n && !confirm(`${n} ${plural(n, "изменение ещё не отправлено", "изменения ещё не отправлены", "изменений ещё не отправлены")} на сервер (нет связи?). Если выйти сейчас, ${n === 1 ? "оно пропадёт" : "они пропадут"}. Всё равно выйти?`)) return;
     store.stop();
+    await signOut(loadSession() ?? session);
     await store.clearCache();
+    forgetPerson();
     onSession(null);
   }
 
@@ -144,12 +170,15 @@ function Workspace({ session, onSession }: { session: Session; onSession: (s: Se
   );
 }
 
-function Shell({ onLogout }: { onLogout: () => void }) {
+function Shell({ onLogout }: { onLogout: () => Promise<void> }) {
   const { store } = useData();
   const loading = useSyncExternalStore(store.subscribe, () => store.status.state === "loading");
   const [section, setSection] = useLocal<Section>("section", "tasks");
   const [filter, setFilter] = useLocal<FilterKey>("filter", "today");
   const [selected, setSelected] = useState<string | null>(null);
+  /** The repeat that was clicked in the calendar, for a task that has several. */
+  const [occurrence, setOccurrence] = useState<LocalDate | undefined>();
+  useTimerWatch();
   const [event, setEvent] = useState<EventDraft | null>(null);
   const [preview, setPreview] = useState<Task | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -161,19 +190,40 @@ function Shell({ onLogout }: { onLogout: () => void }) {
    * Events open in a card beside what was clicked. Tasks do too in the calendar, where the day has
    * to stay in view, and in the side panel elsewhere.
    */
-  const open = (task: Task, occurrence?: string, at?: DOMRect) => {
-    if (task.isEvent) setEvent({ task, occurrence, anchor: at });
-    else {
+  const open = (task: Task, day?: string, at?: DOMRect) => {
+    // Something typed is not saved yet: its card asks about it first.
+    if (cardUnsaved()) return;
+    if (task.isEvent) {
+      setSelected(null);
+      setEvent({ task, occurrence: day, anchor: at });
+    } else {
+      setEvent(null);
       if (at) setAnchor(at);
+      setOccurrence(day);
       setSelected(task.id);
     }
   };
-  const go = (s: Section) => {
+  const show = (s: Section) => {
     setSection(s);
     setSelected(null);
+    setEvent(null);
     setMenuOpen(false);
     setRailShown(false);
   };
+  const { left, back } = useBack<Section>(section, show);
+  const move = (s: Section) => {
+    if (s !== section) left(section);
+    show(s);
+  };
+  const go = (s: Section) => { if (!cardUnsaved()) move(s); };
+  // A list or tag deleted elsewhere, or left from another account, is not a place to add tasks to.
+  useEffect(() => {
+    if (!store.status.lastSyncAt || !filter.includes(":") || filter === `list:${INBOX_ID}`) return;
+    const [kind, id] = [filter.slice(0, filter.indexOf(":")), filter.slice(filter.indexOf(":") + 1)];
+    const row = kind === "list" ? store.get("task_lists", id) : store.get("tags", id);
+    if (!row || row.deleted) setFilter("inbox");
+  }, [store.version, filter, loading]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEscape(() => setMenuOpen(false), menuOpen);
   const startFocus = (t: Task) => {
     focusOn(t.id);
     go("focus");
@@ -193,9 +243,9 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       open(t);
     }
     setLinked(null);
-    history.replaceState(null, "", location.pathname + location.search);
+    history.replaceState(history.state, "", location.pathname + location.search);
   }, [linked, store.version]); // eslint-disable-line react-hooks/exhaustive-deps
-  useTabReminders((t) => { setSection(t.isEvent ? "calendar" : "tasks"); open(t); });
+  useTabReminders((t) => { if (!cardUnsaved()) { go(t.isEvent ? "calendar" : "tasks"); open(t); } });
   const selectedTask = store.get("tasks", selected);
   // A task turned into an event moves to the event editor.
   useEffect(() => {
@@ -242,26 +292,32 @@ function Shell({ onLogout }: { onLogout: () => void }) {
 
       <main className="main">
         {section === "tasks" && <TaskListView filter={filter} selected={selected} onOpen={open} onMenu={() => setMenuOpen(true)} />}
-        {section === "calendar" && <CalendarView onOpen={open} onNewEvent={(d) => setEvent(d)} onMenu={() => setRailShown((v) => !v)} onSearch={() => go("search")} preview={preview} />}
-        {section === "search" && <SearchView onOpen={open} onBack={() => go("tasks")} />}
+        {section === "calendar" && <CalendarView onOpen={open} onNewEvent={(d) => { if (!cardUnsaved()) { setSelected(null); setEvent(d); } }} onMenu={() => setRailShown((v) => !v)} onSearch={() => go("search")} preview={preview} />}
+        {section === "search" && <SearchView onOpen={open} onBack={() => back("tasks")} />}
         {section === "matrix" && <MatrixView selected={selected} onOpen={open} />}
         {section === "habits" && <HabitsView />}
         {section === "focus" && <FocusView onStats={() => go("stats")} />}
         {section === "stats" && <StatsView />}
-        {section === "trash" && <TrashView onBack={() => go("tasks")} />}
+        {section === "trash" && <TrashView onBack={() => back("tasks")} />}
         {section === "settings" && <SettingsView onLogout={onLogout} />}
       </main>
 
       {selectedTask && !selectedTask.deleted && !selectedTask.isEvent && (section === "calendar" ? (
         <EntryCard anchor={anchor} label="Задача" onClose={() => setSelected(null)}>
-          <TaskDetail key={selectedTask.id} task={selectedTask} onClose={() => setSelected(null)} onOpen={(t) => open(t)} onFocus={startFocus} />
+          <TaskDetail key={`${selectedTask.id}:${occurrence ?? ""}`} task={selectedTask} occurrence={occurrence} onClose={() => setSelected(null)} onOpen={(t) => open(t)} onFocus={startFocus} />
         </EntryCard>
       ) : (
-        <aside className="detail">
+        <SidePanel onClose={() => setSelected(null)}>
           <TaskDetail key={selectedTask.id} task={selectedTask} onClose={() => setSelected(null)} onOpen={(t) => open(t)} onFocus={startFocus} />
-        </aside>
+        </SidePanel>
       ))}
-      {event && <EventEditor draft={event} onPreview={setPreview} onClose={() => setEvent(null)} onTask={(id, at) => { setEvent(null); setSection(section === "calendar" ? "calendar" : "tasks"); if (at) setAnchor(at); setSelected(id); }} />}
+      {event && <EventEditor draft={event} onPreview={setPreview} onClose={() => setEvent(null)} onTask={(id, at) => { setEvent(null); if (section !== "calendar") move("tasks"); if (at) setAnchor(at); setOccurrence(undefined); setSelected(id); }} />}
     </div>
   );
+}
+
+/** The task beside the list; Escape closes it. */
+function SidePanel({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
+  useEscape(onClose);
+  return <aside className="detail" aria-label="Задача">{children}</aside>;
 }

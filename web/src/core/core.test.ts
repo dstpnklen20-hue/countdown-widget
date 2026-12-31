@@ -52,6 +52,7 @@ group("RepeatRule", () => {
     expect(describe(rule("DAILY", { interval: 3 }))).toBe("Каждые 3 дня");
     expect(describe(parseRule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR")!)).toBe("По будням");
     expect(describe(rule("WEEKLY", { byDay: [{ day: 3, ordinal: 0 }] }))).toBe("Каждую неделю в среду");
+    expect(describe(rule("WEEKLY", { byDay: [{ day: 2, ordinal: 0 }] }))).toBe("Каждую неделю во вторник");
     expect(describe(rule("WEEKLY", { interval: 2, byDay: [{ day: 5, ordinal: 0 }, { day: 1, ordinal: 0 }] }))).toBe("Каждые 2 недели: пн, пт");
     expect(describe(rule("MONTHLY", { byMonthDay: -1 }))).toBe("Ежемесячно, последний день");
     expect(describe(parseRule("FREQ=MONTHLY;BYDAY=2MO")!)).toBe("Ежемесячно, второй пн");
@@ -191,5 +192,45 @@ group("QuickAddParser", () => {
     const r = p("купить хлеб #дом #магазин");
     expect(r.title).toBe("купить хлеб");
     expect(r.tags).toEqual(["дом", "магазин"]);
+  });
+  test("amounts and places are not dates or times", () => {
+    const milk = p("1.5 литра молока");
+    expect(milk.title).toBe("1.5 литра молока");
+    expect(milk.date).toBeNull();
+    const door = p("Проверить в 2 подъезде домофон");
+    expect(door.title).toBe("Проверить в 2 подъезде домофон");
+    expect(door.time).toBeNull();
+    expect(p("отчёт 1.12").date).toBe("2026-12-01");
+    expect(p("к 1.5 отчёт").date).toBe("2027-05-01");
+  });
+  test("a word before a date goes with it", () => {
+    const gift = p("Подарок к 8 марта");
+    expect(gift.title).toBe("Подарок");
+    expect(gift.date).toBe("2027-03-08");
+  });
+  test("spans of days", () => {
+    const trip = p("Отпуск с 5 по 15 января");
+    expect(trip.title).toBe("Отпуск");
+    expect(trip.date).toBe("2027-01-05");
+    expect(trip.endDate).toBe("2027-01-15");
+    const newYear = p("Поездка с 28 декабря по 3 января");
+    expect(newYear.date).toBe("2026-12-28");
+    expect(newYear.endDate).toBe("2027-01-03");
+    const weekend = p("в субботу и воскресенье дача");
+    expect(weekend.title).toBe("дача");
+    expect(weekend.date).toBe("2026-10-03");
+    expect(weekend.endDate).toBe("2026-10-04");
+    expect(p("в субботу дача").endDate).toBeNull();
+  });
+  test("a length alone can stay in the title", () => {
+    const eggs = parser.parse("Варить яйца 10 минут", true);
+    expect(eggs.title).toBe("Варить яйца 10 минут");
+    expect(eggs.durationMinutes).toBeNull();
+    expect(parser.parse("Созвон в 16 на полчаса", true).durationMinutes).toBe(30);
+  });
+  test("a repeat whose time today has passed starts with the next one", () => {
+    expect(p("каждый день в 8 зарядка").date).toBe(plusDays(today, 1));
+    expect(p("каждый день в 18 прогулка").date).toBe(today);
+    expect(p("по понедельникам в 9 планёрка").date).toBe("2026-10-05");
   });
 });

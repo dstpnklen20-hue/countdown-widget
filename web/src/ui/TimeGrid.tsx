@@ -4,10 +4,10 @@ import type { Task } from "../data/model";
 import { type CalendarEntry, MINUTES_PER_DAY, MIN_BLOCK_MINUTES, isVirtual, layoutBlocks } from "../domain/calendar";
 import { epochAt, isoWeek, localTimeOf, zone, zoneLabel } from "../domain/dates";
 import { happens, isDone } from "../domain/tasks";
-import { Check } from "./common";
+import { Check, useEscape } from "./common";
 import { WEEKDAYS_SHORT } from "./format";
 import { Icon } from "./icons";
-import { FROM_CALENDAR, TASK_DRAG } from "./ArrangePanel";
+import { FROM_CALENDAR, GRABBED, TASK_DRAG } from "./ArrangePanel";
 import { clockIn, zoneCity } from "../domain/zones";
 
 /** Drags on the grid land on 5 minutes, as in the app; with Shift or Alt held, on any minute. */
@@ -19,6 +19,8 @@ const copyKey = (e: { ctrlKey: boolean; metaKey: boolean }) => e.ctrlKey || e.me
 const CLICK_PX = 6;
 /** Blocks lower than this show one centred line. */
 const SHORT_PX = 28;
+/** How near an edge of the grid something held has to be for the grid to scroll. */
+const EDGE_PX = 36;
 /** All-day entries shown per day before "+N". */
 const ALL_DAY_ROWS = 6;
 export const DEFAULT_HOUR_PX = 64;
@@ -81,8 +83,16 @@ export function EntryChip({ e, color, past, onOpen, onToggle, onMenu }: {
   const filled = happens(t);
   const done = isDone(t) && !t.isEvent;
   return (
-    <div role="button" tabIndex={0} draggable={canUnplan(e)}
-      onDragStart={(ev) => { ev.dataTransfer.setData(TASK_DRAG, t.id); ev.dataTransfer.setData(FROM_CALENDAR, e.occurrence); ev.dataTransfer.effectAllowed = "move"; }}
+    <div role="button" tabIndex={0} draggable={!isVirtual(t)}
+      onDragStart={(ev) => {
+        // A drag of something else that passes here (selected text) is not this entry.
+        if (isVirtual(t) || ev.target !== ev.currentTarget) return ev.preventDefault();
+        ev.dataTransfer.clearData();
+        ev.dataTransfer.setData(TASK_DRAG, t.id);
+        ev.dataTransfer.setData(FROM_CALENDAR, e.occurrence);
+        ev.dataTransfer.setData(GRABBED, e.date);
+        ev.dataTransfer.effectAllowed = "move";
+      }}
       className={`chip-entry ${past || done ? "past" : ""} ${t.eventType === "AWAY" ? "away" : ""} ${t.id === PREVIEW_ID ? "draft" : ""}`}
       style={blockColors(color, filled, !!past || done, 45)}
       onClick={(ev) => { ev.stopPropagation(); onOpen(e, ev.currentTarget.getBoundingClientRect()); }}
@@ -90,7 +100,7 @@ export function EntryChip({ e, color, past, onOpen, onToggle, onMenu }: {
       onContextMenu={(ev) => onMenu?.(e, ev)} title={t.title}>
       {!filled && !e.projected && onToggle && <Check done={isDone(t)} wont={t.status === "WONT_DO"} priority={0} onToggle={() => onToggle(e)} />}
       {t.repeatRule && t.id !== PREVIEW_ID && <Icon name="repeat" size={11} />}
-      <span className="chip-text">{e.start != null && !t.isAllDay ? `${formatTime(e.start)} ` : ""}{entryTitle(e)}</span>
+      <span className="chip-text">{e.start != null && !t.isAllDay && <span className="chip-time">{formatTime(e.start)} </span>}{entryTitle(e)}</span>
     </div>
   );
 }
@@ -106,10 +116,12 @@ interface Drag {
   moved: boolean;
   /** Ctrl is held: the block stays, and a copy lands where it is dropped. */
   copy: boolean;
+  /** How far the grid was scrolled when the block was picked up: scrolling on the way counts as moving. */
+  scroll: number;
 }
 
 /** A range being drawn on an empty column with the mouse: a new event of that length. */
-interface Draw { day: LocalDate; from: number; to: number; y?: number }
+interface Draw { day: LocalDate; from: number; to: number; y?: number; /** Where it was begun: it can be drawn down or up from there. */ origin?: number }
 
 /** What a block can do; these keep their identity, so a column redraws only when its own data changes. */
 interface BlockActions {
@@ -182,6 +194,8 @@ const DayColumn = memo(function DayColumn({ day, isToday, list, colorOf, dimPast
               borderLeftColor: faded ? undefined : color,
               opacity: held === e ? 0.35 : e.projected && !filled && !faded ? 0.6 : undefined,
             }}
+            role="button" tabIndex={draft ? -1 : 0} aria-label={`${entryTitle(e)}, ${formatTime(e.start!)}–${formatTime(e.end! % MINUTES_PER_DAY)}`}
+            onKeyDown={(ev) => { if (ev.key === "Enter" && ev.target === ev.currentTarget) actions.open(e, ev.currentTarget.getBoundingClientRect()); }}
             onPointerDown={(ev) => actions.press(ev, e, "move")}
             onClick={(ev) => { ev.stopPropagation(); actions.open(e, ev.currentTarget.getBoundingClientRect()); }}
             onContextMenu={(ev) => actions.menu(e, ev)} title={t.title}>
@@ -236,7 +250,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
   onCopy: (e: CalendarEntry, minutes: number) => void;
   /** A task dragged from the panel: to a time of [day], or (null) into its all-day row. */
   /** [occurrence] is the day the task was picked up from; empty when it comes from the panel. */
-  onDropTask: (taskId: string, day: LocalDate, minute: number | null, occurrence?: LocalDate) => void;
+  onDropTask: (taskId: string, day: LocalDate, minute: number | null, occurrence?: LocalDate, grabbed?: LocalDate) => void;
   /** A task block dropped on the "Распланировать" panel: it loses its date. */
   onUnplan: (taskId: string) => void;
 }) {
@@ -300,30 +314,90 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
     return Math.min(Math.max(Math.floor((((clientY - top) / hourRef.current) * 60) / step) * step, 0), MINUTES_PER_DAY - MIN_BLOCK_MINUTES);
   };
 
+  /** The line of the grid nearest to the pointer: the end of a range is drawn to a line, not into a cell. */
+  const lineAt = (clientY: number, step = SNAP) => {
+    const top = grid.current!.getBoundingClientRect().top;
+    return Math.min(Math.max(Math.round((((clientY - top) / hourRef.current) * 60) / step) * step, 0), MINUTES_PER_DAY);
+  };
+
+  /** While something is held near the top or bottom edge, the grid scrolls on; [follow] redraws after every scroll. */
+  const scrollAtEdges = (pointer: { current: PointerEvent | null }, from: { x?: number; y?: number }, follow: (e: PointerEvent) => void) => {
+    const el = scroller.current!;
+    let frame = 0;
+    const step = () => {
+      const e = pointer.current;
+      const r = el.getBoundingClientRect();
+      // A click near the edge, with the hand a little unsteady, scrolls nothing.
+      const carried = e && Math.hypot(e.clientX - (from.x ?? e.clientX), e.clientY - (from.y ?? e.clientY)) > 10;
+      if (e && carried && e.clientX >= r.left && e.clientX <= r.right) {
+        const up = r.top + EDGE_PX - e.clientY, down = e.clientY - (r.bottom - EDGE_PX);
+        // Above the grid is the all-day row: a task can be dropped there, so only the grid's own edge scrolls.
+        if (up > 0 && up <= EDGE_PX) el.scrollTop -= Math.ceil(up / 4);
+        else if (down > 0) el.scrollTop += Math.ceil(Math.min(down, EDGE_PX) / 4);
+      }
+      frame = requestAnimationFrame(step);
+    };
+    frame = requestAnimationFrame(step);
+    const scrolled = () => { if (pointer.current) follow(pointer.current); };
+    el.addEventListener("scroll", scrolled);
+    return () => {
+      cancelAnimationFrame(frame);
+      el.removeEventListener("scroll", scrolled);
+    };
+  };
+
+  /** Esc while something is held: nothing moves, and letting go afterwards is not a click. */
+  const letGo = () => {
+    markZone(null);
+    setDrag(null);
+    setDraw(null);
+    dragging.current = true;
+    window.addEventListener("pointerup", () => setTimeout(() => { dragging.current = false; }, 50), { once: true });
+  };
+  useEscape(letGo, drag != null || draw != null);
+  const pointer = useRef<PointerEvent | null>(null);
+  const dragNow = useRef(drag);
+  dragNow.current = drag;
+  const drawNow = useRef(draw);
+  drawNow.current = draw;
+
   // While a block is held: follow the pointer, drop it on release. Only a real move is a drag; press and release is a click.
+  const holding = drag != null;
   useEffect(() => {
-    if (!drag) return;
+    if (!holding) return;
+    pointer.current = null;
     const colWidth = (grid.current?.querySelector(".daycol") as HTMLElement | null)?.offsetWidth ?? 100;
-    const index = days.indexOf(drag.entry.date);
-    const move = (e: PointerEvent) => {
+    const index = days.indexOf(dragNow.current!.entry.date);
+    const at = (d: Drag, e: PointerEvent): Drag => {
       const step = stepOf(e);
-      const dMin = Math.round((((e.clientY - drag.y) / hourRef.current) * 60) / step) * step;
-      const dDay = drag.mode === "move" ? Math.min(Math.max(Math.round((e.clientX - drag.x) / colWidth), -index), days.length - 1 - index) : 0;
-      const moved = drag.moved || Math.abs(e.clientY - drag.y) > 4 || Math.abs(e.clientX - drag.x) > 4;
-      if (moved) dragging.current = true;
-      const copy = drag.mode === "move" && copyKey(e);
-      markZone(moved && drag.mode === "move" && canUnplan(drag.entry) ? panelAt(e.clientX, e.clientY) ?? allDayAt(e.clientX, e.clientY) : null);
-      if (dMin !== drag.dMin || dDay !== drag.dDay || moved !== drag.moved || copy !== drag.copy) setDrag({ ...drag, dMin, dDay, moved, copy });
+      const dy = e.clientY - d.y + scroller.current!.scrollTop - d.scroll;
+      const dMin = Math.round(((dy / hourRef.current) * 60) / step) * step;
+      const dDay = d.mode === "move" ? Math.min(Math.max(Math.round((e.clientX - d.x) / colWidth), -index), days.length - 1 - index) : 0;
+      return { ...d, dMin, dDay, moved: d.moved || Math.abs(dy) > 4 || Math.abs(e.clientX - d.x) > 4, copy: d.mode === "move" && copyKey(e) };
+    };
+    const move = (e: PointerEvent) => {
+      const d = dragNow.current;
+      if (!d) return;
+      pointer.current = e;
+      const next = at(d, e);
+      if (next.moved) dragging.current = true;
+      markZone(next.moved && d.mode === "move" && canUnplan(d.entry) ? panelAt(e.clientX, e.clientY) ?? allDayAt(e.clientX, e.clientY) : null);
+      if (next.dMin !== d.dMin || next.dDay !== d.dDay || next.moved !== d.moved || next.copy !== d.copy) {
+        dragNow.current = next;
+        setDrag(next);
+      }
     };
     const up = (e: PointerEvent) => {
+      if (!dragNow.current) return;
+      const drag = at(dragNow.current, e);
       const shift = drag.dDay * MINUTES_PER_DAY + drag.dMin;
       markZone(null);
       // Over the panel only a task is taken; an event dropped there stays where it was.
       const onPanel = drag.moved && drag.mode === "move" && !!panelAt(e.clientX, e.clientY);
       const onAllDay = drag.moved && drag.mode === "move" && canUnplan(drag.entry) && !copyKey(e) && !!allDayAt(e.clientX, e.clientY);
-      if (onPanel && canUnplan(drag.entry)) onUnplan(drag.entry.task.id);
+      if (onPanel) onUnplan(drag.entry.task.id);
       else if (onAllDay) onDropTask(drag.entry.task.id, days[index + drag.dDay], null, drag.entry.occurrence);
-      else if (!onPanel && drag.moved && shift !== 0) {
+      else if (drag.moved && shift !== 0) {
         if (drag.mode === "move" && copyKey(e)) onCopy(drag.entry, shift);
         else onShift(drag.entry, drag.mode === "move" ? shift : 0, shift);
       }
@@ -338,38 +412,69 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
       setTimeout(() => { dragging.current = false; }, 50);
     };
     const noScroll = (e: TouchEvent) => e.preventDefault();
+    const stopScrolling = scrollAtEdges(pointer, dragNow.current!, move);
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", cancel);
     window.addEventListener("touchmove", noScroll, { passive: false });
     return () => {
+      stopScrolling();
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", cancel);
       window.removeEventListener("touchmove", noScroll);
     };
-  }, [drag]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [holding]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Drawing a new event on an empty column.
+  // Drawing a new event on an empty column, down or up from where it was begun.
+  const drawing = draw != null;
   useEffect(() => {
-    if (!draw) return;
+    if (!drawing) return;
+    pointer.current = null;
+    const at = (d: Draw, e: PointerEvent): Draw => {
+      const origin = d.origin ?? d.from;
+      const to = lineAt(e.clientY, stepOf(e));
+      return to < origin ? { ...d, from: to, to: Math.max(origin, to + MIN_BLOCK_MINUTES) } : { ...d, from: origin, to: Math.max(to, origin + MIN_BLOCK_MINUTES) };
+    };
     const move = (e: PointerEvent) => {
-      const step = stepOf(e);
-      const to = Math.min(Math.max(minuteAt(e.clientY, step) + step, draw.from + MIN_BLOCK_MINUTES), MINUTES_PER_DAY);
-      if (to !== draw.to) setDraw({ ...draw, to });
+      const d = drawNow.current;
+      if (!d) return;
+      pointer.current = e;
+      const next = at(d, e);
+      if (next.to !== d.to || next.from !== d.from) {
+        drawNow.current = next;
+        setDraw(next);
+      }
     };
     const up = (e: PointerEvent) => {
-      const end = Math.abs(e.clientY - (draw.y ?? e.clientY)) >= CLICK_PX ? draw.to : undefined;
-      onNew(draw.day, draw.from, end, rectOf(draw.day, draw.from, end ?? draw.from + 60));
+      const d = drawNow.current;
+      if (!d) return;
+      const drawn = Math.abs(e.clientY - (d.y ?? e.clientY)) >= CLICK_PX;
+      const { from, to } = drawn ? at(d, e) : { from: d.origin ?? d.from, to: undefined };
+      onNew(d.day, from, to, rectOf(d.day, from, to ?? from + 60));
       setDraw(null);
     };
+    const stopScrolling = scrollAtEdges(pointer, { y: drawNow.current!.y }, move);
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     return () => {
+      stopScrolling();
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
     };
-  }, [draw]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [drawing]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // The header has no scrollbar: as much room is left there, so the days stand over their columns.
+  const [bar, setBar] = useState(0);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const measure = () => setBar(el.offsetWidth - el.clientWidth);
+    measure();
+    const seen = new ResizeObserver(measure);
+    seen.observe(el);
+    return () => seen.disconnect();
+  }, []);
 
   const hold = useRef<ReturnType<typeof setTimeout>>();
   const latest = useRef<BlockActions>(null as unknown as BlockActions);
@@ -388,7 +493,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
           dragging.current = true;
           navigator.vibrate?.(20);
         }
-        setDrag({ entry, mode, x: e.clientX, y: e.clientY, dMin: 0, dDay: 0, moved: e.pointerType !== "mouse", copy: mode === "move" && copyKey(e) });
+        setDrag({ entry, mode, x: e.clientX, y: e.clientY, dMin: 0, dDay: 0, moved: e.pointerType !== "mouse", copy: mode === "move" && copyKey(e), scroll: scroller.current?.scrollTop ?? 0 });
       };
       if (e.pointerType === "mouse") return begin();
       clearTimeout(hold.current);
@@ -407,7 +512,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
       lastPointer.current = ev.pointerType;
       if (ev.pointerType !== "mouse" || ev.button !== 0) return;
       const from = minuteAt(ev.clientY, stepOf(ev));
-      setDraw({ day, from, to: from + MIN_BLOCK_MINUTES, y: ev.clientY });
+      setDraw({ day, from, to: from + MIN_BLOCK_MINUTES, y: ev.clientY, origin: from });
     },
     // Touch: a tap is a new event at that time (the mouse draws one instead).
     tapEmpty: (ev, day) => {
@@ -428,7 +533,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
       if (!id) return;
       ev.preventDefault();
       setDropAt(null);
-      onDropTask(id, day, minuteAt(ev.clientY, stepOf(ev)), ev.dataTransfer.getData(FROM_CALENDAR));
+      onDropTask(id, day, minuteAt(ev.clientY, stepOf(ev)), ev.dataTransfer.getData(FROM_CALENDAR), ev.dataTransfer.getData(GRABBED));
     },
   };
   const actions = useMemo<BlockActions>(() => ({
@@ -451,7 +556,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
     if (!id) return;
     ev.preventDefault();
     setDropAt(null);
-    onDropTask(id, day, null, ev.dataTransfer.getData(FROM_CALENDAR));
+    onDropTask(id, day, null, ev.dataTransfer.getData(FROM_CALENDAR), ev.dataTransfer.getData(GRABBED));
   };
   const overAllDay = (ev: React.DragEvent) => {
     if (!ev.dataTransfer.types.includes(TASK_DRAG)) return;
@@ -460,7 +565,7 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
   };
   return (
     <div className={`grid-wrap ${secondZone ? "two-zones" : ""}`} onDragLeave={(ev) => !ev.currentTarget.contains(ev.relatedTarget as Node) && setDropAt(null)}>
-      <div className="grid-head">
+      <div className="grid-head" style={{ paddingRight: bar }}>
         <div className="gutter">
           {scaleInfo && days.length > 0 && (
             <>
@@ -476,14 +581,15 @@ export function TimeGrid({ days, today, now, entries, colorOf, dimPast, hourPx, 
           )}
         </div>
         {days.map((d) => (
-          <div key={d} className={`day ${d === today ? "today" : ""}`} onClick={() => onDay(d)}>
+          <div key={d} role="button" tabIndex={0} aria-label={`Открыть день: ${WEEKDAYS_SHORT[dayOfWeek(d) - 1]}, ${parts(d)[2]}`} className={`day ${d === today ? "today" : ""}`} onClick={() => onDay(d)}
+            onKeyDown={(ev) => ev.key === "Enter" && onDay(d)}>
             <div className="w">{WEEKDAYS_SHORT[dayOfWeek(d) - 1]}</div>
             <div className="n">{parts(d)[2]}</div>
           </div>
         ))}
       </div>
       {(hasAllDay || carrying || (drag?.moved && canUnplan(drag.entry))) && (
-        <div className={`allday-row ${allDayOpen ? "open" : ""}`}>
+        <div className={`allday-row ${allDayOpen ? "open" : ""}`} style={{ paddingRight: bar }}>
           <div className="gutter">
             весь день
             {hidden > 0 && <button className="more-link" onClick={() => setAllDayOpen(!allDayOpen)}>{allDayOpen ? "свернуть" : `+${hidden}`}</button>}

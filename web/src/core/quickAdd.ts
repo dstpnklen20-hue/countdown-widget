@@ -2,7 +2,7 @@ import {
   type DayOfWeek, type LocalDate, type LocalTime, MONDAY, SATURDAY, SUNDAY,
   date, isValidDate, next, nextOrSame, parts, plusDays, plusMonths, plusWeeks, plusYears,
 } from "./date";
-import { type Freq, type RepeatRule, WEEKDAYS, rule } from "./repeatRule";
+import { type Freq, type RepeatRule, WEEKDAYS, nextAfter, rule } from "./repeatRule";
 
 /** Port of core/.../QuickAddParser.kt: keep the two in step (the tests are shared word for word). */
 export interface QuickAddResult {
@@ -22,6 +22,8 @@ export interface QuickAddResult {
   endTime: LocalTime | null;
   /** A length like "2 часа", "на полчаса", "for 45 min". */
   durationMinutes: number | null;
+  /** Last day of a span of days: "с 5 по 15 января", "в субботу и воскресенье"; [date] is its first. */
+  endDate: LocalDate | null;
 }
 
 const L = "(?<![\\p{L}\\p{N}])";
@@ -89,13 +91,22 @@ const NEXT_WEEK = rx(`${L}(на следующей неделе|next week)${R}`)
 const WEEKEND = rx(`${L}(в выходные|на выходных|this weekend|on the weekend)${R}`);
 const NEXT_WEEKDAY = rx(`${L}(?:в\\s+|во\\s+)?(?:следующий|следующую|следующее|next)\\s+(${DAY_ALT})${R}`);
 const WEEKDAY = rx(`${L}(?:(?:в|во|on|this)\\s+(${DAY_ALT})|(${FULL_DAY_ALT}))${R}`);
-const DAY_MONTH = rx(`${L}(\\d{1,2})\\s+(${MONTH_ALT})\\.?(?:\\s+(\\d{4}))?${R}`);
+/** "с 5 по 15 января", "с 28 декабря по 3 января 2027". */
+const DATE_RANGE = rx(`${L}(?:с|со|from)\\s+(\\d{1,2})(?:\\s+(${MONTH_ALT})\\.?)?\\s*(?:по|до|to|-|–|—)\\s*(\\d{1,2})\\s+(${MONTH_ALT})\\.?(?:\\s+(\\d{4}))?${R}`);
+/** "в субботу и воскресенье". */
+const WEEKDAY_PAIR = rx(`${L}(?:в|во|on)\\s+(${DAY_ALT})\\s*(?:и|and|-|–|—)\\s*(?:(?:в|во)\\s+)?(${DAY_ALT})${R}`);
+/** "к 8 марта": the word before the date goes with it. */
+const BEFORE_DATE = "(?:(?:к|ко|до|на|by|until|on)\\s+)?";
+const DAY_MONTH = rx(`${L}${BEFORE_DATE}(\\d{1,2})\\s+(${MONTH_ALT})\\.?(?:\\s+(\\d{4}))?${R}`);
 const MONTH_DAY = rx(`${L}(${MONTH_ALT})\\.?\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?${R}`);
-const NUMERIC_DATE = rx(`${L}(\\d{1,2})[./](\\d{1,2})(?:[./](\\d{4}|\\d{2}))?(?![\\p{L}\\p{N}]|[.:/]\\d)`);
+/** "1.5 литра" is an amount: a one-digit month before a word is a date only after "к", "на"... or with a year. */
+const NUMERIC_DATE = rx(`${L}(?:(?:к|ко|до|на|by|until|on)\\s+(\\d{1,2})[./](\\d{1,2})|(\\d{1,2})[./](\\d{2}|\\d(?!\\s+\\p{L})))(?:[./](\\d{4}|\\d{2}))?(?![\\p{L}\\p{N}]|[.:/]\\d)`);
 
 const NOON = rx(`${L}(в полдень|at noon|noon)${R}`);
 // "в 2 часа дня": the word "часа" belongs to the time.
-const TIME_WITH_PREP = rx(`${L}(?:в|к|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2}))?(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?${R}`);
+/** "в 2 подъезде", "к 5 кабинету", "в 2 раза": the number of a place or of times, not an hour. */
+const NOT_PLACE = "(?!\\s+(?:раза|(?:подъезд|квартир|школ|класс|кабинет|магазин|корпус|дом|этаж|палат|больниц|поликлиник|аудитори|комнат|офис|экземпляр|окн|зал|отделени|вагон|ряд|групп|строк|пункт|част)(?:е|и|у|ю|ах|ях|ам|ям))(?![\\p{L}\\p{N}]))";
+const TIME_WITH_PREP = rx(`${L}(?:в|к|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2}))?${NOT_PLACE}(?:\\s*час(?:а|ов)?)?(?:\\s*(утра|дня|вечера|ночи|am|pm|a\\.m\\.|p\\.m\\.))?${R}`);
 const SUFFIX = "(утра|дня|вечера|ночи|am|pm)";
 /** Six groups: start hour, minutes, suffix; end hour, minutes, suffix. */
 const TIME_RANGE = rx(`${L}(?:с|from)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*${SUFFIX}?\\s*(?:до|to|-|–|—)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*${SUFFIX}?${R}`);
@@ -191,7 +202,8 @@ function freqOf(word: string): Freq {
 export class QuickAddParser {
   constructor(private today: LocalDate, private now: LocalTime) {}
 
-  parse(input: string): QuickAddResult {
+  /** [lengthNeedsTime]: a length alone ("Варить яйца 10 минут") stays in the title: a task without a time has none. */
+  parse(input: string, lengthNeedsTime = false): QuickAddResult {
     const s = new Scan(` ${input} `);
     let day: LocalDate | null = null;
     let time: LocalTime | null = null;
@@ -215,18 +227,29 @@ export class QuickAddParser {
       if (w) [day, time] = this.relative(1, w[1]);
     }
 
+    let endDate: LocalDate | null = null;
+    if (day == null) {
+      const m = s.take(DATE_RANGE, (g) => this.dateRange(g) != null);
+      if (m) [day, endDate] = this.dateRange(m)!;
+    }
+
     // A range comes before single times, which would take its first half.
     let endTime: LocalTime | null = null;
     if (time == null) {
       const m = s.take(TIME_RANGE, (g) => rangeOf(g) != null) ?? s.take(TIME_RANGE_COLON, (g) => rangeOf(g) != null);
       if (m) [time, endTime] = rangeOf(m)!;
     }
-    if (day == null) day = this.parseDate(s);
+    if (day == null) {
+      const found = s.recognized.length;
+      day = this.parseDate(s);
+      const words = s.recognized[found];
+      if (day != null && words && dayNamesIn(words).length === 2) endDate = plusDays(day, 1);
+    }
     const dateGiven = day != null;
     if (time == null) time = this.parseTime(s);
-    const duration = endTime == null ? this.parseDuration(s) : null;
+    const duration = endTime == null && (time != null || !lengthNeedsTime) ? this.parseDuration(s) : null;
 
-    const repeatStart = repeat ? this.firstOccurrence(repeat) : null;
+    const repeatStart = repeat ? this.firstOccurrence(repeat, time) : null;
     let finalDate: LocalDate | null;
     if (day != null) finalDate = day;
     else if (repeatStart != null) finalDate = repeatStart;
@@ -238,6 +261,7 @@ export class QuickAddParser {
     return {
       title, date: finalDate, time, priority, tags, listName, repeat,
       recognized: s.recognized, dateGiven, endTime, durationMinutes: duration,
+      endDate: time == null ? endDate : null,
     };
   }
 
@@ -274,10 +298,13 @@ export class QuickAddParser {
     return null;
   }
 
-  private firstOccurrence(r: RepeatRule): LocalDate {
+  /** The first day of the repeat; when its time today has passed, the next one ("каждый день в 8", added at noon). */
+  private firstOccurrence(r: RepeatRule, time: LocalTime | null): LocalDate {
     const days = r.byDay.map((w) => w.day);
-    if (r.freq === "WEEKLY" && days.length) return days.map((d) => nextOrSame(this.today, d)).sort()[0];
-    return this.today;
+    const first = r.freq === "WEEKLY" && days.length ? days.map((d) => nextOrSame(this.today, d)).sort()[0] : this.today;
+    if (first !== this.today || time == null || time > this.now) return first;
+    // A plain "каждый месяц" can start tomorrow: no day of the month was named.
+    return days.length ? nextAfter(r, first) ?? first : plusDays(first, 1);
   }
 
   // --- Relative "через 2 часа" / "in 3 days" ---
@@ -299,6 +326,26 @@ export class QuickAddParser {
 
   // --- Dates ---
 
+  /** "с 5 по 15 января": first and last day, or null when not dates in that order. */
+  private dateRange(g: Groups): [LocalDate, LocalDate] | null {
+    const last = this.validDate(Number(g[3]), monthOf(g[4]), g[5]);
+    if (!last) return null;
+    const month = g[2] ? monthOf(g[2]) : monthOf(g[4]);
+    const year = parts(last)[0];
+    for (const y of [year, year - 1]) {
+      if (!isValidDate(y, month, Number(g[1]))) continue;
+      const first = date(y, month, Number(g[1]));
+      if (first < last) return [first, last];
+    }
+    return null;
+  }
+
+  /** "в субботу и воскресенье": the first of two days in a row, null for days apart. */
+  private pairOf(g: Groups): LocalDate | null {
+    const a = dayNamesIn(g[1])[0], b = dayNamesIn(g[2])[0];
+    return a && b && b === (a % 7) + 1 ? nextOrSame(this.today, a) : null;
+  }
+
   private parseDate(s: Scan): LocalDate | null {
     const t = this.today;
     if (s.take(DAY_AFTER_TOMORROW)) return plusDays(t, 2);
@@ -311,14 +358,17 @@ export class QuickAddParser {
       const d = dayNamesIn(nw[1])[0];
       if (d) return next(t, d);
     }
+    const pair = s.take(WEEKDAY_PAIR, (g) => this.pairOf(g) != null);
+    if (pair) return this.pairOf(pair);
     const wd = s.take(WEEKDAY, (g) => dayNamesIn(g[0]).length > 0);
     if (wd) return nextOrSame(t, dayNamesIn(wd[0])[0]);
     const dm = s.take(DAY_MONTH, (g) => this.validDate(Number(g[1]), monthOf(g[2]), g[3]) != null);
     if (dm) return this.validDate(Number(dm[1]), monthOf(dm[2]), dm[3]);
     const md = s.take(MONTH_DAY, (g) => this.validDate(Number(g[2]), monthOf(g[1]), g[3]) != null);
     if (md) return this.validDate(Number(md[2]), monthOf(md[1]), md[3]);
-    const nd = s.take(NUMERIC_DATE, (g) => this.validDate(Number(g[1]), Number(g[2]), g[3]) != null);
-    if (nd) return this.validDate(Number(nd[1]), Number(nd[2]), nd[3]);
+    const numeric = (g: Groups) => this.validDate(Number(g[1] || g[3]), Number(g[2] || g[4]), g[5]);
+    const nd = s.take(NUMERIC_DATE, (g) => numeric(g) != null);
+    if (nd) return numeric(nd);
     return null;
   }
 

@@ -6,7 +6,7 @@ import { durationMinutes } from "../domain/tasks";
 
 /** Ports of ui/Formats.kt: dates and times read the same as in the app. */
 
-const MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+export const MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
 const MONTHS_SHORT = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
 export const MONTHS_NOM = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
 const WEEKDAYS_FULL = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
@@ -26,6 +26,9 @@ export function formatFullDate(day: LocalDate): string {
   const [y, m, d] = parts(day);
   return `${WEEKDAYS_FULL[dayOfWeek(day) - 1]}, ${d} ${MONTHS_GEN[m - 1]} ${y}`;
 }
+
+/** "31 декабря". */
+export const formatDayMonth = (day: LocalDate): string => `${parts(day)[2]} ${MONTHS_GEN[parts(day)[1] - 1]}`;
 
 /** When an event happens: "Сегодня, 06:35–07:05", "1 окт, 23:00 – 2 окт, 05:45", "1 окт – 3 окт". */
 export function formatEventSpan(t: Task, today: LocalDate): string | null {
@@ -107,8 +110,8 @@ export const REMINDER_PRESETS: { label: string; minutes: number }[] = [
 
 export function reminderLabel(minutes: number, allDay: boolean): string {
   if (allDay) {
-    if (minutes <= 0) return "В день события";
-    const days = Math.round(minutes / 1440);
+    const days = Math.floor(Math.max(minutes, 0) / 1440);
+    if (days === 0) return "В тот же день";
     return days === 1 ? "За 1 день" : `За ${days} ${plural(days, "день", "дня", "дней")}`;
   }
   if (minutes === 0) return "В момент начала";

@@ -1,19 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  type LocalDate, dayOfWeek, formatTime, parseTime, parts, plusDays, plusMonths, plusWeeks, plusYears, previousOrSame, withDayOfMonth,
+  type LocalDate, dayOfWeek, daysBetween, formatTime, parts, plusDays, plusMonths, plusWeeks, plusYears, previousOrSame, withDayOfMonth,
 } from "../core/date";
 import { type CalendarLayer, cssColor, PERSONAL_CALENDAR_ID, type Task, argbOf } from "../data/model";
-import { allDayDue, dueDay, epochAt, nowMinute, timedDue } from "../domain/dates";
+import { allDayDue, dueDay, epochAt, localTimeOf, nowMinute, timedDue } from "../domain/dates";
 import { type CalendarEntry, MINUTES_PER_DAY, calendarEntries, calendarRows, isVirtual, russianHolidays } from "../domain/calendar";
 import { type SeriesScope, SCOPES, TASK_SCOPES, atOccurrence, hasRepeats, shifted } from "../domain/series";
 import { durationMinutes, happens, isDone } from "../domain/tasks";
-import { Dialog, Swatches } from "./common";
+import { Check, Dialog, Swatches, TimeField, useEscape } from "./common";
 import { DEFAULT_HOUR_PX, EntryChip, MAX_HOUR_PX, MIN_HOUR_PX, TimeGrid, blockColors, entryEnd, entryTitle } from "./TimeGrid";
-import { useData, useLocal, useNow, useToday } from "./context";
+import { useData, useDone, useLocal, useNow, useToday } from "./context";
 import type { EventDraft } from "./EventEditor";
 import { CALENDAR_COLORS, MONTHS_NOM, PRIORITY_COLORS, WEEKDAYS_SHORT, formatDay, formatFullDate, monthTitle, periodTitle, reminderLabel } from "./format";
 import { Icon } from "./icons";
-import { ArrangePanel, FROM_CALENDAR, TASK_DRAG } from "./ArrangePanel";
+import { ArrangePanel, FROM_CALENDAR, GRABBED, TASK_DRAG } from "./ArrangePanel";
 import { CalendarFile } from "./CalendarFile";
 import { SyncButton } from "./SyncButton";
 import { zoneChoices, zoneTitle } from "../domain/zones";
@@ -58,6 +58,7 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
   preview: Task | null;
 }) {
   const { store, actions, toast } = useData();
+  const toggleDone = useDone();
   const today = useToday();
   const now = useNow(60_000);
   const s = useCalendarSettings();
@@ -185,15 +186,16 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
         : { startAt: start.at, dueAt: start.at, isAllDay: 1, timeZone: start.timeZone, calendarId },
     });
   };
+  // A press that only closes a menu or a card doesn't start a new event as well.
+  const closing = useRef(false);
+  const onPressAnywhere = () => { closing.current = !!document.querySelector(".menu, .entry-card"); };
+  const newHere = (day: LocalDate, minute: number | null, endMinute?: number, at?: DOMRect) => {
+    if (!closing.current || endMinute != null) newEvent(day, minute, endMinute, at);
+  };
   const openEntry = (e: CalendarEntry, at?: DOMRect) => { if (!isVirtual(e.task)) onOpen(e.task, e.occurrence, at); };
   const openDay = (d: LocalDate) => { setAnchor(d); setMode("day"); };
   const current = (e: CalendarEntry) => store.get("tasks", e.task.id) ?? e.task;
-  const toggleEntry = (e: CalendarEntry) => {
-    const t = current(e);
-    const done = !isDone(t);
-    const undo = actions.setDone(t, done);
-    if (done) toast({ text: `«${t.title}» выполнена`, undo });
-  };
+  const toggleEntry = (e: CalendarEntry) => toggleDone(current(e));
   const openMenu = (e: CalendarEntry, ev: React.MouseEvent) => {
     ev.preventDefault();
     ev.stopPropagation();
@@ -201,63 +203,76 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
   };
   const removeEntry = (e: CalendarEntry, scope: SeriesScope) => {
     const t = current(e);
-    if (t.isEvent) {
-      toast({ text: "Событие удалено", undo: actions.deleteEvent(t, e.occurrence, scope) });
-    } else {
-      actions.delete(t);
-      toast({ text: "Задача удалена", undo: () => actions.restore({ ...t, deleted: 1, updatedAt: Date.now() - 1000 }) });
-    }
+    if (hasRepeats(t)) {
+      const undo = actions.deleteEvent(t, e.occurrence, scope);
+      toast({ text: scope === "ONE" ? "Повтор удалён" : scope === "FOLLOWING" ? "Повторы удалены" : t.isEvent ? "Событие удалено" : "Задача удалена", undo });
+    } else if (t.isEvent) toast({ text: "Событие удалено", undo: actions.deleteEvent(t, e.occurrence, "ALL") });
+    else toast({ text: "Задача удалена", undo: actions.delete(t) });
   };
 
+  /** Puts the occurrence due on [occurrence] where [moved] has it; for a repeating entry asks which repeats go along. */
+  const place = (t: Task, occurrence: LocalDate, moved: Task) => {
+    const was = atOccurrence(t, occurrence);
+    // Dropped back where it was: nothing to do.
+    if (moved.dueAt === was.dueAt && moved.startAt === was.startAt && moved.isAllDay === was.isAllDay) return;
+    if (hasRepeats(t)) return setPending({ id: t.id, occurrence, moved });
+    const undo = actions.update(moved);
+    toast({ text: `«${t.title}»: ${formatDay(dueDay(moved)!, today).toLowerCase()}${moved.isAllDay ? "" : `, ${formatTime(localTimeOf(moved.startAt ?? moved.dueAt!))}`}`, undo });
+  };
   /** A block dropped somewhere else or stretched: moved by [start] minutes, its end by [end]. */
   const onShift = (entry: CalendarEntry, start: number, end: number) => {
-    const t = store.get("tasks", entry.task.id) ?? entry.task;
-    if (hasRepeats(t)) {
-      setPending({ id: t.id, occurrence: entry.occurrence, moved: shifted(t, entry.occurrence, start, end) });
-      return;
-    }
-    const before = t;
-    actions.update(shifted(t, entry.occurrence, start, end));
-    toast({ text: `«${t.title}» перенесено`, undo: () => actions.update({ ...before, updatedAt: store.get("tasks", t.id)?.updatedAt ?? before.updatedAt }) });
+    const t = current(entry);
+    place(t, entry.occurrence, shifted(t, entry.occurrence, start, end));
   };
   /** A block dragged with Ctrl: a separate copy there; the original, and the rest of a series, stay. */
   const onCopy = (entry: CalendarEntry, minutes: number) => {
     const copy = actions.duplicate(current(entry), entry.occurrence);
     const placed = shifted(copy, entry.occurrence, minutes, minutes);
     actions.update(placed);
-    toast({ text: `Копия: «${placed.title}»`, undo: () => actions.delete(store.get("tasks", placed.id) ?? placed) });
+    toast({ text: `Копия: «${placed.title}»`, undo: () => actions.uncreate(placed.id) });
   };
   /** A task carried from the calendar to the panel: it loses its date and waits there to be planned again. */
   const unplan = (taskId: string) => {
     const t = store.get("tasks", taskId);
     if (!t || t.dueAt == null) return;
-    if (t.repeatRule) {
-      toast({ text: "У повторяющейся задачи дату не убрать: сначала отключите повтор" });
-      return;
-    }
-    const before = t;
-    actions.setDue(t, null, null);
-    toast({ text: `«${t.title}» — без даты, в панели`, undo: () => actions.update({ ...before, updatedAt: store.get("tasks", t.id)?.updatedAt ?? before.updatedAt }) });
+    if (t.isEvent) return toast({ text: "Это событие: в панели только задачи. Событие можно сделать задачей в его меню «⋯»" });
+    if (t.repeatRule) return toast({ text: "У повторяющейся задачи дату не убрать: сначала отключите повтор" });
+    const undo = actions.setDue(t, null, null);
+    toast({ text: `«${t.title}» — без даты, в панели`, undo });
   };
-  /** A task dragged from the panel gets that time, keeping its length (half an hour when it has none), or that day. A repeating one asks which repeats move. */
-  const dropTask = (taskId: string, day: LocalDate, minute: number | null, occurrence?: LocalDate) => {
-    const t = store.get("tasks", taskId);
+  /**
+   * Something dropped on [day]: at a time of the grid ([minute]), in the all-day row (null) or in a
+   * cell of the month ("DAY": only the day changes, the time and the length stay). A task from the
+   * panel ([from] is null) gets that time or day; one without a length takes half an hour.
+   */
+  const drop = (id: string, day: LocalDate, minute: number | null | "DAY", from: { occurrence: LocalDate; grabbed: LocalDate } | null) => {
+    const t = store.get("tasks", id);
     if (!t) return;
-    const from = occurrence || dueDay(t);
-    if (hasRepeats(t) && from) {
-      const due = minute == null ? allDayDue(day) : timedDue(day, minute);
-      const moved: Task = minute == null
-        ? { ...t, startAt: null, dueAt: due.at, isAllDay: 1, timeZone: due.timeZone }
-        : { ...t, startAt: due.at, dueAt: due.at + (durationMinutes(t) ?? 30) * 60_000, isAllDay: 0, timeZone: due.timeZone };
-      // Dropped back where it was: nothing to ask.
-      if (moved.dueAt !== atOccurrence(t, from).dueAt || moved.isAllDay !== t.isAllDay) setPending({ id: t.id, occurrence: from, moved });
-      return;
+    const occurrence = from?.occurrence ?? dueDay(t);
+    if (occurrence && t.dueAt != null && (minute === "DAY" || (t.isEvent && t.isAllDay && minute == null))) {
+      const days = from ? daysBetween(from.grabbed, day) : daysBetween(occurrence, day);
+      return place(t, occurrence, atOccurrence(t, plusDays(occurrence, days)));
     }
-    const before = t;
-    if (minute == null) actions.setDue(t, allDayDue(day), null);
-    else actions.setDue(t, timedDue(day, minute), durationMinutes(t) ?? 30);
-    toast({ text: `«${t.title}» запланирована`, undo: () => actions.update({ ...before, updatedAt: store.get("tasks", t.id)?.updatedAt ?? before.updatedAt }) });
+    if (t.isEvent) {
+      if (minute == null || minute === "DAY" || !occurrence) return;
+      const one = atOccurrence(t, occurrence);
+      if (one.startAt != null && one.startAt < one.dueAt! && t.isAllDay) return toast({ text: "Событие идёт несколько дней: время ему можно задать в карточке" });
+      const due = timedDue(day, minute);
+      return place(t, occurrence, { ...one, startAt: due.at, dueAt: due.at + s.eventMinutes * 60_000, isAllDay: 0, timeZone: due.timeZone });
+    }
+    const due = minute == null || minute === "DAY" ? allDayDue(day) : timedDue(day, minute);
+    const length = due.isAllDay ? null : durationMinutes(t) ?? actions.lastLength(t.id) ?? 30;
+    if (hasRepeats(t) && occurrence) {
+      return place(t, occurrence, due.isAllDay
+        ? { ...t, startAt: null, dueAt: due.at, isAllDay: 1, timeZone: due.timeZone }
+        : { ...t, startAt: due.at, dueAt: due.at + length! * 60_000, isAllDay: 0, timeZone: due.timeZone });
+    }
+    if (due.isAllDay && t.isAllDay && t.dueAt === due.at) return;
+    const undo = actions.setDue(t, due, length);
+    toast({ text: `«${t.title}» запланирована`, undo });
   };
+  const dropTask = (id: string, day: LocalDate, minute: number | null, occurrence?: LocalDate, grabbed?: LocalDate) =>
+    drop(id, day, minute, occurrence ? { occurrence, grabbed: grabbed || occurrence } : null);
   const applyPending = (scope: SeriesScope) => {
     if (!pending) return;
     const master = store.get("tasks", pending.id);
@@ -269,7 +284,9 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
       return;
     }
     const reminders = actions.reminders(master.id).filter((r) => r.absoluteAt == null).map((r) => ({ offsetMinutes: r.offsetMinutes ?? 0, kind: r.kind }));
-    actions.saveEvent(pending.moved, reminders, master, pending.occurrence, scope);
+    let undo: (() => void) | undefined;
+    actions.saveEvent(pending.moved, reminders, master, pending.occurrence, scope, (u) => { undo = u; });
+    toast({ text: scope === "ONE" ? "Перенесено только это событие" : "События перенесены", undo });
   };
 
   let days: LocalDate[] = [];
@@ -282,7 +299,9 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
       : mode === "schedule" ? monthTitle(anchor, today) : periodTitle(range[0], range[1], today);
   const todayShown = mode === "year" ? parts(today)[0] === parts(anchor)[0]
     : mode === "month" ? today.slice(0, 7) === anchor.slice(0, 7) : today >= range[0] && today <= range[1];
-  const firstHour = mode === "month" || mode === "year" || mode === "schedule" || !days.includes(today) ? (days[0] ?? today) : today;
+  // "+ Событие" lands where it can be seen: today when it is on the screen, else the start of what is.
+  const newDay = todayShown && (!days.length || days.includes(today)) ? today
+    : days[0] ?? (mode === "month" ? withDayOfMonth(anchor, 1) : range[0]);
 
   return (
     <>
@@ -309,24 +328,24 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
         <div className="seg desktop-seg">
           {MODES.map((m) => <button key={m.key} className={mode === m.key ? "on" : ""} onClick={() => setMode(m.key)}>{m.label}</button>)}
         </div>
-        <button className="btn primary" onClick={() => newEvent(firstHour, Math.min(nowMinute() - (nowMinute() % 60) + 60, 23 * 60))}>
+        <button className="btn primary" onClick={() => newEvent(newDay, Math.min(nowMinute() - (nowMinute() % 60) + 60, 23 * 60))}>
           <Icon name="plus" size={18} /><span className="desktop-only-inline">Событие</span>
         </button>
       </div>
-      <div className="cal-row">
+      <div className="cal-row" onPointerDownCapture={onPressAnywhere}>
       <div className="main-body cal-body" ref={body} style={{ paddingBottom: mode === "month" || mode === "year" || mode === "schedule" ? 40 : 0 }}
         onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
         {mode === "month" && (
           <MonthGrid first={range[0]} month={parts(withDayOfMonth(anchor, 1))[1]} today={today} now={now} entries={entries} colorOf={colorOf} dimPast={s.dimPast}
-            onDay={openDay} onNew={(d, at) => newEvent(d, null, undefined, at)} onOpen={openEntry} onToggle={toggleEntry} onMenu={openMenu} onDropTask={dropTask} />
+            onDay={openDay} onNew={(d, at) => newHere(d, null, undefined, at)} onOpen={openEntry} onToggle={toggleEntry} onMenu={openMenu} onDrop={(id, d, from) => drop(id, d, "DAY", from)} />
         )}
         {mode === "year" && <YearView year={parts(anchor)[0]} firstDay={s.firstDay} today={today} entries={entries}
           onDay={openDay} onMonth={(m) => { setAnchor(m); setMode("month"); }} />}
         {mode === "schedule" && <ScheduleView from={anchor} days={scheduleDays} today={today} now={now} entries={entries} colorOf={colorOf} dimPast={s.dimPast}
-          onOpen={openEntry} onMenu={openMenu} onDay={openDay} onMore={() => setScheduleDays(scheduleDays + SCHEDULE_DAYS)} />}
+          onOpen={openEntry} onToggle={toggleEntry} onMenu={openMenu} onDay={openDay} onMore={() => setScheduleDays(scheduleDays + SCHEDULE_DAYS)} />}
         {days.length > 0 && (
           <TimeGrid days={days} today={today} now={now} entries={entries} colorOf={colorOf} dimPast={s.dimPast} hourPx={s.hourPx} setHourPx={s.setHourPx} dragging={dragging} carrying={arrange} scaleInfo={s.scaleInfo} secondZone={s.secondZone} work={s.work}
-            onDay={openDay} onNew={newEvent} onOpen={openEntry} onToggle={toggleEntry} onMenu={openMenu} onShift={onShift} onCopy={onCopy} onDropTask={dropTask} onUnplan={unplan} />
+            onDay={openDay} onNew={newHere} onOpen={openEntry} onToggle={toggleEntry} onMenu={openMenu} onShift={onShift} onCopy={onCopy} onDropTask={dropTask} onUnplan={unplan} />
         )}
       </div>
       {arrange && mode !== "year" && mode !== "schedule" && <ArrangePanel onOpen={(t, at) => onOpen(t, undefined, at)} onClose={() => setArrange(false)} onUnplan={unplan} />}
@@ -336,17 +355,20 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
           { label: "Открыть", icon: "edit", onClick: () => openEntry(menu.entry, new DOMRect(menu.x, menu.y, 0, 0)) },
           ...(!menu.entry.task.isEvent && !menu.entry.projected && menu.entry.task.displayMode !== "COUNTDOWN"
             ? [{ label: isDone(menu.entry.task) ? "Вернуть в работу" : "Выполнить", icon: "done", onClick: () => toggleEntry(menu.entry) }] : []),
-          { label: "Копия", icon: "tasks", onClick: () => toast({ text: `Копия: «${actions.duplicate(current(menu.entry), menu.entry.occurrence).title}»` }) },
+          { label: "Копия", icon: "tasks", onClick: () => {
+            const copy = actions.duplicate(current(menu.entry), menu.entry.occurrence);
+            toast({ text: `Копия: «${copy.title}»`, undo: () => actions.uncreate(copy.id) });
+          } },
           {
             label: "Удалить", icon: "trash", danger: true,
-            onClick: () => (menu.entry.task.isEvent && menu.entry.task.repeatRule ? setAskDelete(menu.entry) : removeEntry(menu.entry, "ALL")),
+            onClick: () => (hasRepeats(menu.entry.task) ? setAskDelete(menu.entry) : removeEntry(menu.entry, "ALL")),
           },
         ]} />
       )}
       {askDelete && (
         <Dialog title={`Удалить «${askDelete.task.title}»`} onClose={() => setAskDelete(null)} actions={<button className="btn" onClick={() => setAskDelete(null)}>Отмена</button>}>
           <div className="menu" style={{ position: "static", boxShadow: "none" }}>
-            {SCOPES.map((sc) => <button key={sc.key} className={sc.key === "ALL" ? "error-text" : undefined} onClick={() => { removeEntry(askDelete, sc.key); setAskDelete(null); }}>{sc.label}</button>)}
+            {(askDelete.task.isEvent ? SCOPES : TASK_SCOPES).map((sc) => <button key={sc.key} className={sc.key === "ALL" ? "error-text" : undefined} onClick={() => { removeEntry(askDelete, sc.key); setAskDelete(null); }}>{sc.label}</button>)}
           </div>
         </Dialog>
       )}
@@ -363,18 +385,16 @@ export function CalendarView({ onOpen, onNewEvent, onMenu, onSearch, preview }: 
 
 /** The right-click menu of a block. */
 function EntryMenu({ x, y, items, onClose }: { x: number; y: number; onClose: () => void; items: { label: string; icon: string; danger?: boolean; onClick: () => void }[] }) {
+  useEscape(onClose);
+  const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    ref.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
     const close = () => onClose();
-    const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("mousedown", close);
-    window.addEventListener("keydown", key);
-    return () => {
-      window.removeEventListener("mousedown", close);
-      window.removeEventListener("keydown", key);
-    };
-  }, [onClose]);
+    return () => window.removeEventListener("mousedown", close);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   return (
-    <div className="menu" role="menu" style={{ position: "fixed", left: Math.min(x, window.innerWidth - 220), top: Math.min(y, window.innerHeight - 200) }}
+    <div ref={ref} className="menu" role="menu" style={{ position: "fixed", left: Math.min(x, window.innerWidth - 220), top: Math.min(y, window.innerHeight - 200) }}
       onMouseDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
       {items.map((it) => (
         <button key={it.label} role="menuitem" className={it.danger ? "error-text" : undefined} onClick={() => { onClose(); it.onClick(); }}>
@@ -394,6 +414,7 @@ function LayersMenu({ s, calendars, onClose }: { s: Settings; calendars: Calenda
   const [editing, setEditing] = useState<CalendarLayer | "new" | null>(null);
   const [file, setFile] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  useEscape(onClose, !editing && !file);
   useEffect(() => {
     if (editing || file) return;
     const close = (e: MouseEvent) => {
@@ -406,7 +427,9 @@ function LayersMenu({ s, calendars, onClose }: { s: Settings; calendars: Calenda
   const toggle = (id: string) => s.setHidden(s.hidden.includes(id) ? s.hidden.filter((x) => x !== id) : [...s.hidden, id]);
   return (
     <div ref={ref} className="menu layers" style={{ right: 0, top: "100%" }}>
-      <div className="side-title">Календари</div>
+      <div className="side-title row">Календари<span className="spacer" />
+        <button className="icon-btn mobile-only" style={{ width: "auto" }} aria-label="Закрыть" onClick={onClose}><Icon name="close" size={18} /></button>
+      </div>
       {calendars.map((c) => (
         <div key={c.id} className="layer-row">
           <label className="row">
@@ -447,11 +470,9 @@ function LayersMenu({ s, calendars, onClose }: { s: Settings; calendars: Calenda
       </label>
       {s.work && (
         <div className="row layer-check" style={{ paddingLeft: 30 }}>
-          <input className="field" type="time" style={{ width: "auto" }} aria-label="Начало рабочего дня" value={formatTime(s.work.start)}
-            onChange={(e) => { const m = parseTime(e.target.value); if (m != null && m < s.work!.end) s.setWork({ ...s.work!, start: m }); }} />
+          <TimeField style={{ width: "auto" }} label="Начало рабочего дня" value={s.work.start} onChange={(m) => m < s.work!.end && s.setWork({ ...s.work!, start: m })} />
           –
-          <input className="field" type="time" style={{ width: "auto" }} aria-label="Конец рабочего дня" value={formatTime(s.work.end)}
-            onChange={(e) => { const m = parseTime(e.target.value); if (m != null && m > s.work!.start) s.setWork({ ...s.work!, end: m }); }} />
+          <TimeField style={{ width: "auto" }} label="Конец рабочего дня" value={s.work.end} onChange={(m) => m > s.work!.start && s.setWork({ ...s.work!, end: m })} />
         </div>
       )}
       <label className="row layer-check">Календарь новых
@@ -460,13 +481,13 @@ function LayersMenu({ s, calendars, onClose }: { s: Settings; calendars: Calenda
         </select>
       </label>
       <div className="row layer-check">Масштаб часа
-        <span className="row">
+        <span className="stepper">
           <button className="btn small" style={{ width: "auto" }} aria-label="Мельче" onClick={() => s.setHourPx(Math.max(s.hourPx - 8, MIN_HOUR_PX))}>−</button>
           <span>{s.hourPx}</span>
           <button className="btn small" style={{ width: "auto" }} aria-label="Крупнее" onClick={() => s.setHourPx(Math.min(s.hourPx + 8, MAX_HOUR_PX))}>+</button>
         </span>
       </div>
-      <div className="muted small" style={{ padding: "0 10px 6px" }}>Или Ctrl + колёсико над сеткой. Shift + колёсико листает период. Мышью время ставится с шагом 5 минут, с Shift или Alt — с точностью до минуты. Перетаскивание с Ctrl делает копию</div>
+      <div className="muted small desktop-only" style={{ padding: "0 10px 6px" }}>Или Ctrl + колёсико над сеткой. Shift + колёсико листает период. Мышью время ставится с шагом 5 минут, с Shift или Alt — с точностью до минуты. Перетаскивание с Ctrl делает копию</div>
       <button onClick={() => setFile(true)}><Icon name="sync" size={16} />Импорт и экспорт .ics</button>
       {editing && <CalendarDialog calendar={editing === "new" ? null : editing} onClose={() => setEditing(null)} />}
       {file && <CalendarFile onClose={() => setFile(false)} />}
@@ -501,7 +522,7 @@ function CalendarDialog({ calendar, onClose }: { calendar: CalendarLayer | null;
     </>}>
       <div className="form">
         <input className="field" autoFocus value={name} placeholder="Название" onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && save()} />
-        <Swatches value={color} onChange={(c) => c != null && setColor(c)} allowNone={false} palette={CALENDAR_COLORS} />
+        <div><Swatches value={color} onChange={(c) => c != null && setColor(c)} allowNone={false} palette={CALENDAR_COLORS} /></div>
         <label className="row">Уведомление для событий
           <select className="field" style={{ width: "auto" }} value={timed ?? ""} onChange={(e) => setTimed(e.target.value === "" ? null : Number(e.target.value))}>
             {TIMED_DEFAULTS.map((m) => <option key={String(m)} value={m ?? ""}>{m == null ? "Нет" : reminderLabel(m, false)}</option>)}
@@ -519,11 +540,12 @@ function CalendarDialog({ calendar, onClose }: { calendar: CalendarLayer | null;
 
 // --- Month, year, schedule ---
 
-function MonthGrid({ first, month, today, now, entries, colorOf, dimPast, onDay, onNew, onOpen, onToggle, onMenu, onDropTask }: {
+function MonthGrid({ first, month, today, now, entries, colorOf, dimPast, onDay, onNew, onOpen, onToggle, onMenu, onDrop }: {
   first: LocalDate; month: number; today: LocalDate; now: number; entries: Map<LocalDate, CalendarEntry[]>; colorOf: (t: Task) => string; dimPast: boolean;
   onDay: (d: LocalDate) => void; onNew: (d: LocalDate, at: DOMRect) => void; onOpen: (e: CalendarEntry, at?: DOMRect) => void;
   onToggle: (e: CalendarEntry) => void; onMenu: (e: CalendarEntry, ev: React.MouseEvent) => void;
-  onDropTask: (taskId: string, day: LocalDate, minute: number | null, occurrence?: LocalDate) => void;
+  /** [from] says which occurrence was picked up and by which of its days; null for a task from the panel. */
+  onDrop: (id: string, day: LocalDate, from: { occurrence: LocalDate; grabbed: LocalDate } | null) => void;
 }) {
   const cells = Array.from({ length: 42 }, (_, i) => plusDays(first, i));
   return (
@@ -536,7 +558,10 @@ function MonthGrid({ first, month, today, now, entries, colorOf, dimPast, onDay,
             onDragOver={(ev) => ev.dataTransfer.types.includes(TASK_DRAG) && ev.preventDefault()}
             onDrop={(ev) => {
               const id = ev.dataTransfer.getData(TASK_DRAG);
-              if (id) { ev.preventDefault(); onDropTask(id, d, null, ev.dataTransfer.getData(FROM_CALENDAR)); }
+              if (!id) return;
+              ev.preventDefault();
+              const occurrence = ev.dataTransfer.getData(FROM_CALENDAR);
+              onDrop(id, d, occurrence ? { occurrence, grabbed: ev.dataTransfer.getData(GRABBED) || occurrence } : null);
             }}>
             <button className="num" onClick={(e) => { e.stopPropagation(); onDay(d); }}>{parts(d)[2]}</button>
             {list.slice(0, 4).map((e, i) => <EntryChip key={i} e={e} color={colorOf(e.task)} past={dimPast && entryEnd(e) < now} onOpen={onOpen} onToggle={onToggle} onMenu={onMenu} />)}
@@ -575,9 +600,9 @@ function YearView({ year, firstDay, today, entries, onDay, onMonth }: {
 }
 
 /** Days ahead as a list of their entries, like the app's «Расписание». */
-function ScheduleView({ from, days, today, now, entries, colorOf, dimPast, onOpen, onMenu, onDay, onMore }: {
+function ScheduleView({ from, days, today, now, entries, colorOf, dimPast, onOpen, onToggle, onMenu, onDay, onMore }: {
   from: LocalDate; days: number; today: LocalDate; now: number; entries: Map<LocalDate, CalendarEntry[]>; colorOf: (t: Task) => string; dimPast: boolean;
-  onOpen: (e: CalendarEntry, at?: DOMRect) => void; onMenu: (e: CalendarEntry, ev: React.MouseEvent) => void; onDay: (d: LocalDate) => void; onMore: () => void;
+  onOpen: (e: CalendarEntry, at?: DOMRect) => void; onToggle: (e: CalendarEntry) => void; onMenu: (e: CalendarEntry, ev: React.MouseEvent) => void; onDay: (d: LocalDate) => void; onMore: () => void;
 }) {
   const list = Array.from({ length: days }, (_, i) => plusDays(from, i)).filter((d) => entries.get(d)?.length || d === today);
   return (
@@ -595,12 +620,15 @@ function ScheduleView({ from, days, today, now, entries, colorOf, dimPast, onOpe
               {(entries.get(d) ?? []).map((e, k) => {
                 const color = colorOf(e.task);
                 const faded = (isDone(e.task) && !e.task.isEvent) || (dimPast && entryEnd(e) < now);
+                const task = !happens(e.task);
                 return (
-                  <button key={k} className={`sched-entry ${faded ? "past" : ""}`} onClick={(ev) => onOpen(e, ev.currentTarget.getBoundingClientRect())} onContextMenu={(ev) => onMenu(e, ev)}
-                    style={blockColors(color, happens(e.task), faded, 45)}>
+                  <div key={k} role="button" tabIndex={0} className={`sched-entry ${task ? "task" : ""} ${faded ? "past" : ""}`} onClick={(ev) => onOpen(e, ev.currentTarget.getBoundingClientRect())} onContextMenu={(ev) => onMenu(e, ev)}
+                    onKeyDown={(ev) => ev.key === "Enter" && onOpen(e, ev.currentTarget.getBoundingClientRect())}
+                    style={{ ...blockColors(color, happens(e.task), faded, 45), ...(task ? { borderLeftColor: color } : {}) }}>
+                    {task && !e.projected && <Check done={isDone(e.task)} wont={e.task.status === "WONT_DO"} priority={0} onToggle={() => onToggle(e)} />}
                     <span className="t">{entryTitle(e)}</span>
                     <span className="small">{e.start == null ? "Весь день" : `${formatTime(e.start)}–${formatTime((e.end ?? e.start) % MINUTES_PER_DAY)}`}{e.task.location ? ` · ${e.task.location}` : ""}</span>
-                  </button>
+                  </div>
                 );
               })}
             </div>
